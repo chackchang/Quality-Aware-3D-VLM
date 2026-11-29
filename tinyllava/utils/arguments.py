@@ -33,6 +33,14 @@ class ModelArguments:
     tokenizer_use_fast: bool = field(default=False)
     tokenizer_padding_side: str = field(default='right')
 
+    # --- OQPF / 3D connector ---------------------------------------------
+    point_hidden_size: int = field(
+        default=1152, metadata={"help": "Point feature width (Point-MAE: 1152)."})
+    oqpf_hidden_dim: int = field(default=256)
+    oqpf_latent_dim: int = field(default=128)
+    oqpf_grid_size: str = field(
+        default="24,24", metadata={"help": "Visual token grid 'H,W'."})
+
 
 @dataclass
 class DataArguments:
@@ -43,6 +51,22 @@ class DataArguments:
     image_folder: Optional[str] = field(default=None)
     image_aspect_ratio: str = 'square'
     conv_version: str = 'pretrain'
+
+    # --- Optional 3D / OQPF pipeline -------------------------------------
+    is_3d: bool = field(default=False,
+                        metadata={"help": "Use LazySupervised3DDataset + 3D collator."})
+    point_feat_root: Optional[str] = field(
+        default=None,
+        metadata={"help": "Root directory for relative point_feat_path entries."})
+    point_condition: str = field(
+        default="clean",
+        metadata={"help": "Which degradation condition to load (clean / sparse_50 / hole_cutout)."})
+    point_grid_size: str = field(
+        default="24,24",
+        metadata={"help": "Visual token grid 'H,W' (must match oqpf_grid_size)."})
+    point_feature_dim: int = field(
+        default=1152,
+        metadata={"help": "Point feature width (must match point_hidden_size)."})
 
 
 @dataclass

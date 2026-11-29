@@ -113,11 +113,17 @@ oqpf/                                      # vendored OQPF core operators
 ├── local_mix.py                           #   SparseLocalMix (1-ring grid mixing)
 ├── vae.py                                 #   SharedVAE / SharedPrivateVAE
 ├── quality.py                             #   label-free geometric badness s_P
+├── degradation_3d.py                      #   dropout / hole / noise + grid alignment
 └── __init__.py
 
 tinyllava/model/connector/oqpf_projector.py   # OQPFQualityConnector ("oqpf_gpoe")
+tinyllava/model/connector/mlp_3d.py           # MLPConcatConnector ("mlp_3d" ablation)
 tinyllava/model/modeling_tinyllava.py         # 3D inputs + auxiliary-loss hook
-scripts/test_vlm_e2e_smoke.py                 # offline end-to-end forward/backward test
+tinyllava/data/dataset_3d.py                  # LazySupervised3DDataset + 3D collator
+scripts/prepare_scanqa_features.py            # offline ScanQA -> .pt feature bundles
+scripts/eval_scanqa_robustness.py             # EM@1 / BLEU-4 / w_P_mean per condition
+scripts/test_vlm_e2e_smoke.py                 # connector forward/backward smoke test
+scripts/test_train_eval_smoke.py              # data -> Trainer -> eval closed loop
 scripts/zero2.json                            # DeepSpeed ZeRO-2 config
 ```
 
@@ -160,6 +166,24 @@ Model params: 0.14M | SMOKE TEST PASSED
 No model weights are downloaded. `deepspeed`/`peft` are stubbed automatically when
 not installed; the script also runs on CPU.
 
+> **Environment note.** Use **Python 3.9 / 3.10**. On Python 3.11+ importing
+> `tinyllava.data.template` fails with
+> `ValueError: mutable default <class 'StringFormatter'> ... use default_factory`:
+> the upstream templates use dataclass *instance* defaults, which CPython 3.11+
+> rejects. This is an upstream TinyLLaVA limitation, unrelated to the OQPF code.
+
+The full pipeline (dummy ScanQA -> `LLaVATrainer` -> robustness eval) is covered
+by a second offline test:
+
+```bash
+python scripts/test_train_eval_smoke.py
+# [smoke] dummy data ready -> 2 Trainer steps -> eval on 3 conditions -> PASS
+```
+
+It generates 10 train / 4 eval synthetic ScanQA samples, trains for two real
+steps on CPU, saves a checkpoint, evaluates `clean / sparse_50 / hole_cutout`,
+and checks that 2D-only batches and the `mlp_3d` ablation still work.
+
 ---
 
 ## Model configuration
@@ -180,6 +204,8 @@ Set the connector in the model config (`config.json`):
 
 `hidden_size` must equal the LLM hidden size (2048 for Qwen2.5-3B). The connector
 registers itself as `oqpf_gpoe` when `tinyllava.model.connector` is imported.
+The same values are exposed as `train.py` flags: `--point_hidden_size`,
+`--oqpf_hidden_dim`, `--oqpf_latent_dim` and `--oqpf_grid_size H,W`.
 
 ### Data contract
 
@@ -196,6 +222,89 @@ addition to the standard `images` / `image_sizes`:
 
 All fields are optional. Because HuggingFace `Trainer` calls `model(**batch)`,
 a dataset collator only needs to emit these keys for the 3D objective to switch on.
+`LazySupervised3DDataset` / `DataCollatorFor3DSupervisedDataset` do exactly that:
+a sample with `"point_feat_path"` carries real point tokens, and a plain 2D
+sample gets zeroed placeholders plus all-`False` masks (or, if the whole batch is
+2D, the keys are omitted and the original path runs unchanged).
+
+---
+
+## Data preparation (ScanQA)
+
+```
+point cloud + camera pose
+        │  degradation: clean / sparse_50 / hole_cutout
+        ▼
+project_points_to_grid  ──►  s_P, token_has_point, patch_coords, grid stats
+        │  frozen encoder (PointNet or Point-MAE)
+        ▼
+                 <sample>_<condition>.pt  +  scanqa_*.json
+```
+
+### Dummy data (no ScanNet download)
+
+```bash
+python scripts/prepare_scanqa_features.py --dummy_mode \
+    --output_dir data/scanqa_dummy \
+    --dummy_train_samples 10 --dummy_eval_samples 4 \
+    --grid_size 24 --point_dim 1152
+```
+
+Produces `scanqa_train.json`, `scanqa_eval.json`, `meta.json`, dummy images and
+`features/<id>_<condition>.pt` for all three conditions.
+
+### Real ScanQA / ScanNet
+
+```bash
+python scripts/prepare_scanqa_features.py \
+    --scanqa_json data/scanqa/scanqa_train.json \
+    --pc_dir data/scannet/points \
+    --image_folder data/scannet/frames \
+    --poses_json data/scannet/camera_poses.json \
+    --output_dir data/scanqa_qav3d \
+    --grid_size 24 --point_dim 1152 --fov 60 \
+    --encoder pointnet
+```
+
+Assumptions (adapt the loaders in the script if your export differs):
+
+* JSON records: `{"scene_id", "question", "answers" | "answer", "image"}`;
+* clouds: `<pc_dir>/<scene_id>.npy` (`[M,3]` / `[M,6]`) or `.npz` with
+  `points` / `xyz`;
+* poses (optional): `{scene_id: 4x4 world->camera}`. Without poses the cloud is
+  treated as camera-frame;
+* default intrinsics: 60° pinhole for `img_size`.
+
+Degradation conditions:
+
+| condition | operator |
+| --- | --- |
+| `clean` | none |
+| `sparse_50` | `apply_random_dropout(points, 0.5)` |
+| `hole_cutout` | `apply_spatial_hole(points, 0.25)` (image-space blind spot) |
+
+All three operators also accept precomputed grids
+(`apply_random_dropout(pt_tokens=..., token_has_point=..., ...)`) if you prefer
+to degrade features instead of clouds.
+
+### Feature encoder hook
+
+`--encoder pointnet` uses `oqpf.degradation_3d.LightweightPointNet(out_dim=1152)`
+(seeded, frozen). To plug in a frozen Point-MAE, pass
+`--encoder my_pkg.pointmae:build_encoder`, where `build_encoder(out_dim=1152)`
+returns a callable `(points[N, P, 3], mask[N, P]) -> [N, C]`.
+
+### Bundle format
+
+```python
+{
+  "pt_tokens":       FloatTensor [N, C],   # C = --point_dim (1152)
+  "patch_coords":    LongTensor  [N, 2],   # (row, col) on the token grid
+  "token_mask":      BoolTensor  [N],
+  "token_has_point": BoolTensor  [N],
+  "s_P":             FloatTensor [N, 1],
+}
+```
 
 ---
 
@@ -215,8 +324,18 @@ deepspeed --include localhost:0,1,2,3,4,5,6,7 --master_port 29500 \
     --tune_type_llm frozen \
     --tune_type_vision_tower frozen \
     --tune_type_connector full \
-    --data_path /path/to/data.json \
-    --image_folder /path/to/images \
+    --data_path data/scanqa_qav3d/scanqa_train.json \
+    --image_folder data/scanqa_qav3d \
+    --conv_version qwen2_instruct \
+    --is_3d True \
+    --point_feat_root data/scanqa_qav3d \
+    --point_condition clean \
+    --point_grid_size 24,24 \
+    --point_feature_dim 1152 \
+    --point_hidden_size 1152 \
+    --oqpf_hidden_dim 256 \
+    --oqpf_latent_dim 128 \
+    --oqpf_grid_size 24,24 \
     --bf16 True \
     --model_max_length 2048 \
     --per_device_train_batch_size 4 \
@@ -224,6 +343,11 @@ deepspeed --include localhost:0,1,2,3,4,5,6,7 --master_port 29500 \
     --learning_rate 2e-5 \
     --output_dir ./checkpoints/qav3d-qwen2.5-3b
 ```
+
+`--is_3d True` routes `make_supervised_data_module` to
+`LazySupervised3DDataset` + `DataCollatorFor3DSupervisedDataset`; without it the
+stock 2D pipeline is untouched. `--point_condition` selects which degradation
+bundle to train on (mix conditions across epochs for robustness training).
 
 Notes:
 
@@ -237,14 +361,61 @@ Notes:
 
 ---
 
+## Robustness evaluation
+
+```bash
+python scripts/eval_scanqa_robustness.py \
+    --model_path ./checkpoints/qav3d-qwen2.5-3b \
+    --data_path data/scanqa_qav3d/scanqa_eval.json \
+    --point_feat_root data/scanqa_qav3d \
+    --image_folder data/scanqa_qav3d \
+    --point_grid_size 24,24 --point_feature_dim 1152 \
+    --conditions clean sparse_50 hole_cutout \
+    --max_new_tokens 32 \
+    --output_md eval_results.md
+```
+
+The script generates answers per condition and writes:
+
+```markdown
+| Condition | N | EM@1 | BLEU-4 | w_P_mean |
+| --- | ---: | ---: | ---: | ---: |
+| clean | 500 | 0.412 | 0.38 | 0.91 |
+| sparse_50 | 500 | 0.388 | 0.35 | 0.93 |
+| hole_cutout | 500 | 0.365 | 0.32 | 0.84 |
+```
+
+* `EM@1`: exact match against any reference answer (normalized);
+* `BLEU-4`: corpus BLEU-4 with brevity penalty;
+* `w_P_mean`: mean point-fusion weight. For `oqpf_gpoe` it is the per-token
+  precision share `T_P_eff / (T_I + T_P_eff)` read from
+  `connector.last_aux_out`; for `mlp_3d` it falls back to the fraction of tokens
+  carrying a point.
+
+### Ablation: plain MLP concat
+
+The `mlp_3d` connector consumes the exact same 3D arguments and exposes the same
+`_connector` attribute, so the same data/collator and scripts work unchanged:
+
+```bash
+    --connector_type mlp_3d --mlp3d_hidden_dim 256
+```
+
+It has no quality model, so its loss is pure cross-entropy (`last_oqpf_losses`
+stays empty) — a clean “MLP concat vs. quality-aware gPoE” comparison.
+
+---
+
 ## Status and limitations
 
-* The connector, the 3D forward hook and the auxiliary objective are implemented
-  and smoke-tested end to end (CPU, synthetic data).
-* The 3D dataset/collator that produces `pt_tokens` and `s_P` is **not** part of
-  this repository; the training hook is ready, but real training needs a
-  point-cloud dataloader.
-* No benchmark numbers are reported yet.
+* Connector, 3D forward hook, degradation operators, grid alignment, 3D
+  dataset/collator, offline preparation and robustness evaluation are
+  implemented and smoke-tested end to end (CPU, synthetic data).
+* The real-data loader is deliberately thin: it expects ScanQA JSON plus
+  per-scene `.npy/.npz` clouds and optional poses. Adapt
+  `prepare_scanqa_features.py` if your ScanNet export differs.
+* No benchmark numbers are reported yet; the table above is the expected format,
+  not measured results.
 
 ---
 

@@ -12,6 +12,8 @@ from oqpf.vae import SharedPrivateVAE
 class OQPFQualityConnector(Connector):
     """观测质量感知的 gPoE 跨模态融合连接器（适配 TinyLLaVA_Factory + Qwen2.5）。"""
 
+    accepts_3d = True
+
     def __init__(self, config):
         super().__init__(config)
         rgb_dim = getattr(config, "vision_hidden_size", 768)

@@ -132,9 +132,9 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         oqpf_active = (
             pt_tokens is not None
             and images is not None
-            and self._is_oqpf_connector()
+            and self._supports_3d()
         )
-        if oqpf_active:
+        if oqpf_active and hasattr(self.connector, "last_aux_out"):
             # Drop aux tensors from a previous step so a missing point cloud
             # can never silently reuse stale posteriors.
             self.connector.last_aux_out = {}
@@ -176,7 +176,7 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
 
         # Quality-aware auxiliary objective. Only when the OQPF connector
         # actually fused a point cloud and a badness target was supplied.
-        if oqpf_active and s_P is not None:
+        if oqpf_active and s_P is not None and self._is_oqpf_connector():
             aux_loss = self._compute_oqpf_aux_loss(s_P)
             if aux_loss is not None:
                 if isinstance(outputs, tuple):
@@ -241,7 +241,7 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         images = images.to(device=self.device, dtype=self.dtype)
         image_features = self.vision_tower(images, **kwargs)
 
-        if pt_tokens is not None and self._is_oqpf_connector():
+        if pt_tokens is not None and self._supports_3d():
             if image_features.shape[:2] != pt_tokens.shape[:2]:
                 raise ValueError(
                     "OQPF connector needs one point token per image token: "
@@ -275,6 +275,10 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         except Exception:
             return False
         return isinstance(self.connector, OQPFQualityConnector)
+
+    def _supports_3d(self):
+        """Whether the active connector consumes point tokens (OQPF, mlp_3d, ...)."""
+        return bool(getattr(self.connector, "accepts_3d", False))
 
     @staticmethod
     def _diag_kl(mu_1, var_1, mu_2, var_2):

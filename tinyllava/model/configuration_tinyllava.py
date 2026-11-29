@@ -3,6 +3,16 @@ from transformers import CONFIG_MAPPING
 from transformers import AutoConfig
 from tinyllava.utils.constants import *
 
+
+def _parse_grid(value):
+    """Accept (H, W), [H, W] or 'H,W' / 'HxW' and return a tuple of ints."""
+    if isinstance(value, (list, tuple)):
+        return (int(value[0]), int(value[1]))
+    parts = str(value).lower().replace("x", ",").split(",")
+    if len(parts) != 2:
+        raise ValueError(f"oqpf_grid_size must be 'H,W', got {value!r}")
+    return (int(parts[0]), int(parts[1]))
+
 class TinyLlavaConfig(PretrainedConfig):
 
     model_type = "tinyllava"
@@ -88,7 +98,13 @@ class TinyLlavaConfig(PretrainedConfig):
         self.tokenizer_use_fast = getattr(config, 'tokenizer_use_fast', False)
         self.tokenizer_model_max_length = getattr(config, 'model_max_length', 2048)
         self.tokenizer_padding_side = getattr(config, 'tokenizer_padding_side', 'right')
-        
+
+        # OQPF / 3D connector settings (defaults match the Qwen2.5-3B setup).
+        self.point_hidden_size = getattr(config, 'point_hidden_size', 1152)
+        self.oqpf_hidden_dim = getattr(config, 'oqpf_hidden_dim', 256)
+        self.oqpf_latent_dim = getattr(config, 'oqpf_latent_dim', 128)
+        self.oqpf_grid_size = _parse_grid(getattr(config, 'oqpf_grid_size', (24, 24)))
+
         self._load_text_config()
         self._load_vision_config()
       
