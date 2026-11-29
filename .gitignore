@@ -61,3 +61,7 @@ checkpoints/*
 scripts/.ipynb_checkpoints/*
 test/*
 output/*
+
+# Downloaded training environment (large binary archive)
+vlm3d_env.tar.gz
+vlm3d_env.tar.gz.part

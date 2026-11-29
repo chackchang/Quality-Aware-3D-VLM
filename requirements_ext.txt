@@ -1,0 +1,31 @@
+# Optional extensions for Quality-Aware-3D-VLM (UG-GRPO + serving benchmark).
+#
+# The core training environment stays exactly as pinned in pyproject.toml
+# (transformers==4.40.1, torch, tokenizers==0.19.0, accelerate==0.27.2,
+# peft==0.10.0, ...). Install this file *in addition* to the core env:
+#
+#     pip install -r requirements_ext.txt
+#
+# Nothing here is required to run the base OQPF SFT pipeline or its smoke tests.
+
+# --- UG-GRPO LoRA post-training -------------------------------------------
+# peft is already a core dependency (0.10.0); pinned again for clarity.
+peft==0.10.0
+
+# TRL is OPTIONAL and only used by ``scripts/train_grpo.py --backend trl``.
+# IMPORTANT COMPATIBILITY NOTE:
+#   modern TRL (>=0.9) requires transformers>=4.45, while this repo pins
+#   transformers==4.40.1. On that pin ``pip install trl`` either resolves an
+#   incompatible build or upgrades transformers and breaks TinyLLaVA.
+#   Because of this, ``scripts/train_grpo.py`` defaults to a self-contained
+#   GRPO loop that is fully validated on CPU, and only the reward helpers
+#   (``trl_reward_functions``) are exposed for a future TRL integration.
+# Uncomment the line below only if you have separately upgraded transformers.
+# trl>=0.9.6
+
+# --- High-throughput serving (Table 2) ------------------------------------
+# vLLM is OPTIONAL. It is not installable on Windows without WSL2, and the
+# custom TinyLlava multimodal architecture needs a vLLM multimodal plugin to be
+# served by the engine. ``scripts/benchmark_serving.py`` detects it and falls
+# back to a clearly labelled PyTorch backend when unavailable.
+vllm>=0.6.0 ; platform_system != "Windows"

@@ -74,7 +74,16 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         ))
         self.post_init()
 
-    
+        # Scene-level uncertainty summary, refreshed on every fused forward.
+        # ``w_P_mean`` is the mean point-fusion precision share and
+        # ``sigma_total_mean`` the mean posterior total variance (trace over the
+        # latent dims). Both are plain floats so callers (UG-GRPO prompting,
+        # evaluation, serving) can read them without touching tensors.
+        self.last_uncertainty_stats = {}
+        # Dynamic foreground-pruning bookkeeping (image tokens before/after).
+        self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
+
+
     def get_input_embeddings(self):
         return self.language_model.get_input_embeddings()
 
@@ -125,9 +134,12 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         token_mask: Optional[torch.BoolTensor] = None,
         token_has_point: Optional[torch.BoolTensor] = None,
         s_P: Optional[torch.FloatTensor] = None,
+        prune_background_tokens: bool = False,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         self.last_oqpf_losses = {}
+        self.last_uncertainty_stats = {}
+        self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
 
         oqpf_active = (
             pt_tokens is not None
@@ -159,6 +171,7 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
                 patch_coords=patch_coords,
                 token_mask=token_mask,
                 token_has_point=token_has_point,
+                prune_background_tokens=prune_background_tokens,
             )
 
         outputs = self.language_model.forward(
@@ -193,12 +206,20 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         inputs: Optional[torch.Tensor] = None,
         images: Optional[torch.Tensor] = None,
         image_sizes: Optional[torch.Tensor] = None,
+        pt_tokens: Optional[torch.Tensor] = None,
+        patch_coords: Optional[torch.Tensor] = None,
+        token_mask: Optional[torch.Tensor] = None,
+        token_has_point: Optional[torch.Tensor] = None,
+        prune_background_tokens: bool = False,
         **kwargs,
     ) -> Union[GenerateOutput, torch.LongTensor]:
         position_ids = kwargs.pop("position_ids", None)
         attention_mask = kwargs.pop("attention_mask", None)
         if "inputs_embeds" in kwargs:
             raise NotImplementedError("`inputs_embeds` is not supported")
+
+        self.last_uncertainty_stats = {}
+        self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
 
         if images is not None:
             (
@@ -215,7 +236,12 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
                 None,
                 None,
                 images,
-                image_sizes=image_sizes
+                image_sizes=image_sizes,
+                pt_tokens=pt_tokens,
+                patch_coords=patch_coords,
+                token_mask=token_mask,
+                token_has_point=token_has_point,
+                prune_background_tokens=prune_background_tokens,
             )
         else:
             inputs_embeds = self.language_model.get_input_embeddings()(inputs)
@@ -264,7 +290,91 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
             )
         else:
             image_features = self.connector(image_features)
+        self._update_uncertainty_stats()
         return image_features
+
+    # ------------------------------------------------------------------
+    # Scene-level uncertainty summary (task 1)
+    # ------------------------------------------------------------------
+    def _update_uncertainty_stats(self):
+        """Cache ``w_P_mean`` and ``sigma_total_mean`` from the last fusion.
+
+        ``w_P`` is the per-token precision share of the point modality,
+        ``T_P_eff / (T_I + T_P_eff)``, averaged over the latent axis; the scene
+        value is its mean over valid tokens. ``sigma_total`` is the posterior
+        total variance ``trace(1/(T_I + T_P_eff))`` per token, averaged over
+        valid tokens. Both are stored as floats in
+        :attr:`last_uncertainty_stats`.
+        """
+        self.last_uncertainty_stats = {}
+        if not self._is_oqpf_connector():
+            return
+        aux = getattr(self.connector, "last_aux_out", None) or {}
+        T_I = aux.get("T_I")
+        T_P = aux.get("T_P")
+        if T_I is None or T_P is None:
+            return
+        has_point = aux.get("has_point")
+        token_mask = aux.get("token_mask")
+        with torch.no_grad():
+            T_I = T_I.detach().float()
+            T_P = T_P.detach().float()
+            if has_point is None:
+                ctx = torch.zeros_like(T_P)
+            else:
+                ctx = has_point.detach().to(T_P.dtype).unsqueeze(-1)
+            t_p_eff = T_P * ctx
+            lam = (T_I + t_p_eff).clamp_min(1e-8)
+            w = t_p_eff / lam                       # [B, N, D]
+            sigma = 1.0 / lam                       # [B, N, D]
+            w_tok = w.mean(-1)                      # [B, N]
+            sigma_tok = sigma.sum(-1)               # [B, N] (trace of posterior)
+            if token_mask is not None:
+                m = token_mask.detach().to(w_tok.dtype)
+                denom = m.sum().clamp_min(1.0)
+                w_mean = (w_tok * m).sum() / denom
+                sigma_mean = (sigma_tok * m).sum() / denom
+            else:
+                w_mean = w_tok.mean()
+                sigma_mean = sigma_tok.mean()
+        self.last_uncertainty_stats = {
+            "w_P_mean": float(w_mean),
+            "sigma_total_mean": float(sigma_mean),
+        }
+
+    # ------------------------------------------------------------------
+    # Dynamic multimodal token pruning (task 1)
+    # ------------------------------------------------------------------
+    def _compute_prune_mask(self, token_mask=None, token_has_point=None):
+        """Build a per-image foreground mask from the connector grid.
+
+        Foreground is the set of grid cells that actually own a 3D point
+        (``token_has_point``) intersected with the valid-token mask. This is the
+        signal that shrinks a real 24x24 scene from 576 to the ~120-300 occupied
+        cells. If the caller did not pass ``token_has_point`` we fall back to the
+        connector's 1-ring ``has_point`` context. Samples with no foreground at
+        all keep every token so a pure-2D sample can never collapse to an empty
+        sequence. Returns ``None`` when the connector exposes no token grid.
+        """
+        aux = getattr(self.connector, "last_aux_out", None) or {}
+        fg = token_has_point
+        if fg is None:
+            fg = aux.get("has_point")
+        if fg is None:
+            return None
+        fg = fg.detach().to(torch.bool)
+        tm = token_mask
+        if tm is None:
+            tm = aux.get("token_mask")
+        if tm is not None:
+            tm = tm.detach().to(device=fg.device, dtype=torch.bool)
+            if tm.shape == fg.shape:
+                fg = fg & tm
+        keep_any = fg.any(dim=-1)
+        if not bool(keep_any.all()):
+            fg = fg.clone()
+            fg[~keep_any] = True
+        return fg
 
     # ------------------------------------------------------------------
     # OQPF quality-aware auxiliary loss
@@ -392,6 +502,7 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         self, input_ids, position_ids, attention_mask, past_key_values, labels,
         images, image_sizes=None,
         pt_tokens=None, patch_coords=None, token_mask=None, token_has_point=None,
+        prune_background_tokens=False,
     ):
         vision_tower = self.vision_tower
         if vision_tower is None or images is None or input_ids.shape[1] == 1:
@@ -405,6 +516,17 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
             token_mask=token_mask,
             token_has_point=token_has_point,
         )
+
+        # Dynamic foreground compression: only at inference, only when the
+        # connector exposes a token-level grid. Dropping image rows here keeps
+        # labels aligned automatically because the IGNORE block below is sized
+        # from the (possibly pruned) feature count.
+        prune_masks = None
+        if prune_background_tokens and not self.training and self._supports_3d():
+            prune_masks = self._compute_prune_mask(token_mask, token_has_point)
+            if prune_masks is not None and prune_masks.shape[1] != image_features.shape[1]:
+                prune_masks = None
+        self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
 
         # TODO: image start / end is not implemented here to support pretraining.
         if getattr(self.config, 'tune_mm_mlp_adapter', False):
@@ -463,7 +585,14 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
                 cur_new_labels.append(cur_labels_noim[i])
                 if i < num_images:
                     cur_image_features = image_features[cur_image_idx]
+                    n_before = int(cur_image_features.shape[0])
+                    if prune_masks is not None:
+                        m = prune_masks[cur_image_idx]
+                        if m.shape[0] == n_before and bool(m.any()):
+                            cur_image_features = cur_image_features[m]
                     cur_image_idx += 1
+                    self.last_prune_stats["image_tokens_before"] += n_before
+                    self.last_prune_stats["image_tokens_after"] += int(cur_image_features.shape[0])
                     cur_new_input_embeds.append(cur_image_features)
                     cur_new_labels.append(torch.full((cur_image_features.shape[0],), IGNORE_INDEX, device=cur_labels.device, dtype=cur_labels.dtype))
 

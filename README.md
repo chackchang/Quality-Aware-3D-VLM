@@ -6,6 +6,10 @@ targeting **Qwen2.5-3B** as the language backbone, with a **quality-aware
 product-of-experts (gPoE)** connector that fuses image and point features in
 *precision* space.
 
+![Quality-Aware 3D-VLM architecture](assets/architecture.webp)
+
+*Figure 1 — RGB + point-cloud precision-weighted gPoE architecture (TinyLLaVA backbone, Qwen2.5-3B).*
+
 ---
 
 ## Overview
@@ -122,8 +126,12 @@ tinyllava/model/modeling_tinyllava.py         # 3D inputs + auxiliary-loss hook
 tinyllava/data/dataset_3d.py                  # LazySupervised3DDataset + 3D collator
 scripts/prepare_scanqa_features.py            # offline ScanQA -> .pt feature bundles
 scripts/eval_scanqa_robustness.py             # EM@1 / BLEU-4 / w_P_mean per condition
+scripts/train_grpo.py                         # UG-GRPO post-training (LoRA, rewards)
+scripts/benchmark_serving.py                  # Table 1 + Table 2 (infra + robustness)
 scripts/test_vlm_e2e_smoke.py                 # connector forward/backward smoke test
 scripts/test_train_eval_smoke.py              # data -> Trainer -> eval closed loop
+scripts/test_grpo_serving_smoke.py            # rewards + pruning + LoRA + tables smoke
+requirements_ext.txt                          # optional trl / vllm extras
 scripts/zero2.json                            # DeepSpeed ZeRO-2 config
 ```
 
@@ -406,16 +414,145 @@ stays empty) — a clean “MLP concat vs. quality-aware gPoE” comparison.
 
 ---
 
+## Inference acceleration: dynamic token pruning
+
+After OQPF fusion the model caches a scene-level uncertainty summary in
+`model.last_uncertainty_stats`:
+
+| key | meaning |
+| --- | --- |
+| `w_P_mean` | mean point-modality precision share `T_P_eff / (T_I + T_P_eff)` |
+| `sigma_total_mean` | mean posterior total variance `trace(1/(T_I + T_P_eff))` |
+
+The inference-only flag `prune_background_tokens=True` drops image tokens whose
+grid cell has **no own 3D point** (`token_has_point ∩ token_mask`, falling back
+to the connector's 1-ring `has_point` when own-point flags are absent) from the
+LLM sequence, shrinking the 576-token multimodal budget to the actual
+foreground (typically ~120–300 tokens). It is honoured only when
+`not model.training` and the connector exposes a token grid; a sample with no
+foreground keeps every token, and label alignment is preserved automatically
+(the IGNORE block is sized from the pruned feature count).
+
+```python
+model.eval()
+out = model(                      # or model.generate(...)
+    input_ids=ids, images=imgs,
+    pt_tokens=pt, patch_coords=coords,
+    token_mask=mask, token_has_point=has_point,
+    prune_background_tokens=True,
+)
+print(model.last_prune_stats)     # {"image_tokens_before": 576, "image_tokens_after": 214}
+```
+
+`generate` now also forwards the optional 3D tensors, so the same pruning (and
+real 3D fusion) applies to answer generation.
+
+---
+
+## UG-GRPO post-training (`scripts/train_grpo.py`)
+
+Uncertainty-Guided GRPO adapts an SFT checkpoint with **PEFT LoRA**, sampling
+`num_generations=4` answers per prompt and ranking them *within the group* (no
+critic model, single-4090 friendly).
+
+* **Explicit uncertainty prompting.** Before sampling, `w_P_mean` is injected
+  into the prompt:
+  * `w_P_mean >= 0.50` → `[Sensor: 3D reliable]`
+  * `w_P_mean < 0.50` → `[Sensor: 3D degraded (w_P=0.34), rely on 2D visual cues and avoid guessing]`
+* **Verifiable rewards** (importable, unit-tested):
+  * `uncertainty_calibrated_accuracy_reward`: reliable (`w_P>=0.45`) correct `+1.0`;
+    degraded (`w_P<0.45`) correct `+1.5` (double); degraded wrong `-1.0`.
+  * `honest_abstention_reward`: `+0.8` when `sigma_total_mean > threshold` and the
+    answer uses a cautious phrase (`"uncertain"`, `"limited visual"`,
+    `"cannot determine"`, …).
+  * `token_f1_and_concise_reward`: token-level F1 plus `+0.2` when `<= 15` words.
+
+```bash
+pip install -r requirements_ext.txt          # peft (already core); trl/vllm optional
+python scripts/train_grpo.py \
+    --model_path checkpoints/qav3d-qwen2.5-3b-sft \
+    --data_path data/scanqa_qav3d/scanqa_train.json \
+    --image_folder data/scanqa_qav3d --point_feat_root data/scanqa_qav3d \
+    --point_condition sparse_50 --num_generations 4 --max_steps 200 \
+    --lora_r 8 --lora_alpha 16 --lr 1e-4 \
+    --output_dir checkpoints/qav3d-qwen2.5-3b-uggrpo
+```
+
+> **TRL compatibility.** The repo pins `transformers==4.40.1`, while modern
+> `trl` (>=0.9) wants `transformers>=4.45`. `trl` is therefore *optional*:
+> `--backend trl` raises a clear error when it is unavailable/incompatible, and
+> the default `--backend self` runs an equivalent self-contained GRPO loop that
+> is the validated path. `trl_reward_functions()` exports the three rewards for a
+> future `GRPOTrainer` integration.
+
+---
+
+## Serving benchmark & paper tables (`scripts/benchmark_serving.py`)
+
+```bash
+python scripts/benchmark_serving.py \
+    --model_path checkpoints/qav3d-qwen2.5-3b-sft \
+    --baseline_model_path checkpoints/qav3d-qwen2.5-3b-mlp3d \
+    --grpo_model_path checkpoints/qav3d-qwen2.5-3b-uggrpo \
+    --data_path data/scanqa_qav3d/scanqa_eval.json \
+    --image_folder data/scanqa_qav3d --point_feat_root data/scanqa_qav3d \
+    --batch_sizes 1 4 8 --num_trials 20 --max_new_tokens 32 \
+    --output_md benchmark_serving.md
+```
+
+It emits two Markdown tables:
+
+* **Table 1** — `MLP-3D (SFT)` vs `OQPF-gPoE (SFT)` vs `OQPF-gPoE (SFT + UG-GRPO)`
+  across `clean / sparse_50 / hole_cutout`, with `EM@1`, `BLEU-4`, `w_P_mean` and
+  a **Hallucination Rate** (confident wrong answers; abstentions excluded).
+* **Table 2** — `HF Native (fixed 576)` vs `Dynamic Token Pruning` vs
+  `vLLM Engine` at `BS=1/4/8`, with TTFT (ms), P50/P99 E2E latency (ms),
+  throughput (tok/s), peak VRAM (GB) and KV-cache (GB).
+
+Honesty guarantees: on CPU/no-CUDA, peak VRAM is `N/A (CPU)` and the KV-cache
+column is an analytical estimate marked `(est.)`. If `vllm` is missing — or
+installable but unable to serve this custom multimodal model — the row is
+explicitly labelled as a PyTorch fallback, never as a vLLM measurement.
+
+---
+
+## Local smoke tests
+
+```bash
+# core: connector forward/backward, aux-loss exactness, 2D backward compat
+python scripts/test_vlm_e2e_smoke.py
+
+# full loop: dummy ScanQA -> LLaVATrainer -> robustness eval
+python scripts/test_train_eval_smoke.py
+
+# new: reward rules, dynamic pruning, LoRA GRPO update, both tables (CPU)
+python scripts/test_grpo_serving_smoke.py
+```
+
+`test_grpo_serving_smoke.py` uses the offline tiny fixture, runs a real LoRA
+policy-gradient step (group-relative advantages + backward), checks that
+`prune_background_tokens=True` shrinks the multimodal sequence in both `forward`
+and `generate`, and renders Table 1 + Table 2 end-to-end. No downloads, no GPU.
+
+---
+
 ## Status and limitations
 
 * Connector, 3D forward hook, degradation operators, grid alignment, 3D
   dataset/collator, offline preparation and robustness evaluation are
   implemented and smoke-tested end to end (CPU, synthetic data).
+* Scene-level uncertainty stats (`last_uncertainty_stats`), inference-time
+  `prune_background_tokens`, UG-GRPO (LoRA + group-relative advantages), the
+  three uncertainty rewards and the serving benchmark are implemented and
+  covered by `scripts/test_grpo_serving_smoke.py` on CPU.
 * The real-data loader is deliberately thin: it expects ScanQA JSON plus
   per-scene `.npy/.npz` clouds and optional poses. Adapt
   `prepare_scanqa_features.py` if your ScanNet export differs.
-* No benchmark numbers are reported yet; the table above is the expected format,
-  not measured results.
+* No benchmark numbers are reported yet; the tables above are the expected
+  format, not measured results.
+* Not yet validated on real hardware/data: GRPO convergence on ScanQA, a real
+  vLLM engine serving this custom architecture, and actual GPU VRAM readings.
+  Those require a CUDA GPU (and WSL2/Linux for vLLM) plus the real checkpoints.
 
 ---
 
