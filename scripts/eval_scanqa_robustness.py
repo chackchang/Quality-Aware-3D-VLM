@@ -1,14 +1,14 @@
-"""Robustness evaluation of a fine-tuned OQPF 3D-VLM on ScanQA conditions.
+"""Robustness evaluation of a fine-tuned OCR-context VLM on ScanQA conditions.
 
-For each degradation condition (``clean`` / ``sparse_50`` / ``hole_cutout``)
-the script generates answers on the corresponding offline feature bundles and
-reports:
+For each OCR degradation condition (``clean`` / ``ocr_drop_50`` /
+``ocr_corrupt_50`` / ``empty``) the script generates answers on the
+corresponding offline OCR feature bundles and reports:
 
-* ``EM@1``   – exact match against any ground-truth answer;
-* ``BLEU-4`` – corpus BLEU-4 over word tokens;
-* ``w_P_mean`` – mean point-fusion weight. For ``oqpf_gpoe`` this is the
-  per-token precision share ``T_P_eff / (T_I + T_P_eff)``; for ``mlp_3d`` it
-  degrades to the fraction of tokens that carry a point.
+* ``EM@1``       – exact match against any ground-truth answer;
+* ``BLEU-4``     – corpus BLEU-4 over word tokens;
+* ``w_ocr_mean`` – mean OCR reliability over valid OCR boxes. For ``ocr_context``
+  it is the masked mean of ``w_ocr``; for ``mlp_ocr`` it falls back to the raw
+  PaddleOCR confidence; ``M=0`` / ``empty`` samples report ``0.0``.
 
 Results are written as a Markdown table (default ``eval_scanqa_robustness.md``).
 Per-sample predictions can be dumped with ``--dump_predictions``.
@@ -17,9 +17,9 @@ Usage::
 
     python scripts/eval_scanqa_robustness.py \
         --model_path checkpoints/qav3d-qwen2.5-3b \
-        --data_path data/scanqa_qav3d/scanqa_eval.json \
-        --point_feat_root data/scanqa_qav3d \
-        --image_folder data/scanqa_qav3d \
+        --data_path data/scanqa_ocr/scanqa_eval.json \
+        --ocr_feat_root data/scanqa_ocr \
+        --image_folder data/scanqa_ocr \
         --output_md eval_results.md
 """
 
@@ -36,10 +36,9 @@ from PIL import Image
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from tinyllava.data.dataset_3d import (  # noqa: E402
-    LazySupervised3DDataset,
-    load_point_feature_pack,
-    parse_grid_size,
+from tinyllava.data.dataset_ocr import (  # noqa: E402
+    LazySupervisedOCRDDataset,
+    load_ocr_feature_pack,
 )
 from tinyllava.model.configuration_tinyllava import TinyLlavaConfig  # noqa: E402
 from tinyllava.model.modeling_tinyllava import (  # noqa: E402
@@ -47,7 +46,9 @@ from tinyllava.model.modeling_tinyllava import (  # noqa: E402
 )
 from tinyllava.data.template import TemplateFactory  # noqa: E402
 
-CONDITIONS = ("clean", "sparse_50", "hole_cutout")
+CONDITIONS = ("clean", "ocr_drop_50", "ocr_corrupt_50", "empty")
+
+OCR_MODEL_KEYS = ("ocr_embeds", "ocr_boxes", "ocr_conf", "ocr_vis_stats", "ocr_mask")
 
 
 # ---------------------------------------------------------------------------
@@ -154,22 +155,21 @@ def _build_data_args(args):
 
     return SimpleNamespace(
         image_folder=args.image_folder or str(Path(args.data_path).parent),
-        image_aspect_ratio="square",
+        image_aspect_ratio=getattr(args, "image_aspect_ratio", "square"),
         image_processor=getattr(args, "image_processor", None),
         is_multimodal=True,
         conv_version=args.conv_version,
-        point_feat_root=args.point_feat_root or str(Path(args.data_path).parent),
-        point_condition="clean",
-        point_grid_size=args.point_grid_size,
-        point_feature_dim=args.point_feature_dim,
+        is_ocr=True,
+        ocr_feat_root=args.ocr_feat_root or str(Path(args.data_path).parent),
+        ocr_condition="clean",
+        ocr_embed_dim=getattr(args, "ocr_embed_dim", 384),
+        ocr_vis_stat_dim=getattr(args, "ocr_vis_stat_dim", 2),
     )
 
 
-def _load_point_fields(dataset, sample):
-    path = dataset._resolve_pack_path(sample.get("point_feat_path"))
-    if path is None:
-        return dataset._placeholder()
-    return load_point_feature_pack(path)
+def _load_ocr_fields(dataset, i):
+    """Return aligned OCR tensors for dataset index ``i``."""
+    return dataset.get_ocr_fields(i)
 
 
 def _build_prompt(template, question):
@@ -178,17 +178,39 @@ def _build_prompt(template, question):
     return answer_less.replace("<|im_end|>", "")
 
 
-def _w_point_mean(aux, token_has_point):
-    has = aux.get("has_point", token_has_point)
-    has = has.to(torch.bool)
-    T_I = aux.get("T_I")
-    T_P = aux.get("T_P")
-    if T_I is not None and T_P is not None:
-        ctx = has.unsqueeze(-1).to(T_P.dtype)
-        t_p = T_P * ctx
-        w = t_p / (T_I + t_p).clamp_min(1e-8)
-        return float(w.mean())
-    return float(has.float().mean())
+def _ocr_kwargs(ocr_fields, device):
+    return {
+        key: ocr_fields[key].unsqueeze(0).to(device)
+        for key in OCR_MODEL_KEYS
+    }
+
+
+def _w_ocr_mean(aux, ocr_mask=None):
+    """Masked mean of ``aux['w_ocr']`` over valid OCR boxes."""
+    w = aux.get("w_ocr")
+    if w is None:
+        return 0.0
+    mask = aux.get("ocr_mask", ocr_mask)
+    if mask is None:
+        return float(w.float().mean()) if w.numel() > 0 else 0.0
+    mask = mask.to(w.device).to(torch.bool)
+    if mask.numel() == 0 or not bool(mask.any()):
+        return 0.0
+    w = w.detach().float()
+    return float((w * mask.to(w.dtype)).sum() / mask.to(w.dtype).sum().clamp_min(1.0))
+
+
+def _scene_w_ocr_mean(model, image, ocr_fields, device):
+    stats = getattr(model, "last_uncertainty_stats", {}) or {}
+    if "w_ocr_mean" in stats:
+        return float(stats["w_ocr_mean"])
+    with torch.no_grad():
+        model.encode_images(image.unsqueeze(0), **_ocr_kwargs(ocr_fields, device))
+    stats = getattr(model, "last_uncertainty_stats", {}) or {}
+    if "w_ocr_mean" in stats:
+        return float(stats["w_ocr_mean"])
+    aux = getattr(model.connector, "last_aux_out", {}) or {}
+    return _w_ocr_mean(aux, ocr_fields["ocr_mask"].unsqueeze(0))
 
 
 # ---------------------------------------------------------------------------
@@ -197,12 +219,14 @@ def _w_point_mean(aux, token_has_point):
 
 def evaluate_condition(model, tokenizer, template, dataset, args):
     device = args.device
-    preds, refs_all, w_points = [], [], []
+    model.eval()
+    preds, refs_all, w_ocrs = [], [], []
     prediction_dump = []
     n = min(len(dataset), args.max_samples)
     for i in range(n):
         sample = dataset.list_data_dict[i]
-        item = _load_point_fields(dataset, sample)
+        ocr_fields = _load_ocr_fields(dataset, i)
+        ocr_kwargs = _ocr_kwargs(ocr_fields, device)
 
         image = Image.open(
             os.path.join(dataset.data_args.image_folder, sample["image"])
@@ -220,6 +244,7 @@ def evaluate_condition(model, tokenizer, template, dataset, args):
                 inputs=input_ids,
                 images=image.unsqueeze(0),
                 attention_mask=torch.ones_like(input_ids),
+                **ocr_kwargs,
                 max_new_tokens=args.max_new_tokens,
                 do_sample=False,
                 num_beams=1,
@@ -233,17 +258,7 @@ def evaluate_condition(model, tokenizer, template, dataset, args):
         refs = sample.get("answers") or [sample.get("answer", "")]
         preds.append(text)
         refs_all.append(refs)
-
-        with torch.no_grad():
-            model.encode_images(
-                image.unsqueeze(0),
-                pt_tokens=item["pt_tokens"].unsqueeze(0).to(device),
-                patch_coords=item["patch_coords"].unsqueeze(0).to(device),
-                token_mask=item["token_mask"].unsqueeze(0).to(device),
-                token_has_point=item["token_has_point"].unsqueeze(0).to(device),
-            )
-        aux = getattr(model.connector, "last_aux_out", {}) or {}
-        w_points.append(_w_point_mean(aux, item["token_has_point"].unsqueeze(0).to(device)))
+        w_ocrs.append(_scene_w_ocr_mean(model, image, ocr_fields, device))
 
         prediction_dump.append(
             {"id": sample.get("id", i), "prediction": text, "answers": refs}
@@ -251,24 +266,24 @@ def evaluate_condition(model, tokenizer, template, dataset, args):
 
     em = sum(exact_match(p, r) for p, r in zip(preds, refs_all))
     row = {
-        "condition": args.point_condition,
+        "condition": args.ocr_condition,
         "n": len(preds),
         "em": em / max(1, len(preds)),
         "bleu4": corpus_bleu4(preds, refs_all),
-        "w_P_mean": sum(w_points) / max(1, len(w_points)),
+        "w_ocr_mean": sum(w_ocrs) / max(1, len(w_ocrs)),
     }
     return row, prediction_dump
 
 
 def render_markdown(rows):
     lines = [
-        "| Condition | N | EM@1 | BLEU-4 | w_P_mean |",
+        "| Condition | N | EM@1 | BLEU-4 | w_ocr_mean |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
         lines.append(
             f"| {r['condition']} | {r['n']} | {r['em']:.3f} | "
-            f"{r['bleu4']:.2f} | {r['w_P_mean']:.4f} |"
+            f"{r['bleu4']:.2f} | {r['w_ocr_mean']:.4f} |"
         )
     return "\n".join(lines)
 
@@ -289,22 +304,22 @@ def run_eval(args):
     rows = []
     all_predictions = {}
     for condition in args.conditions:
-        data_args.point_condition = condition
-        dataset = LazySupervised3DDataset(
+        data_args.ocr_condition = condition
+        dataset = LazySupervisedOCRDDataset(
             data_path=args.data_path, tokenizer=tokenizer, data_args=data_args
         )
-        args.point_condition = condition
+        args.ocr_condition = condition
         row, dump = evaluate_condition(model, tokenizer, template, dataset, args)
         rows.append(row)
         all_predictions[condition] = dump
         print(
-            f"[eval] {condition:12s} N={row['n']:4d}  EM@1={row['em']:.3f}  "
-            f"BLEU-4={row['bleu4']:.2f}  w_P={row['w_P_mean']:.4f}"
+            f"[eval] {condition:16s} N={row['n']:4d}  EM@1={row['em']:.3f}  "
+            f"BLEU-4={row['bleu4']:.2f}  w_ocr={row['w_ocr_mean']:.4f}"
         )
 
     md = render_markdown(rows)
     with open(args.output_md, "w", encoding="utf-8") as f:
-        f.write("# ScanQA Robustness Evaluation\n\n")
+        f.write("# ScanQA OCR Robustness Evaluation\n\n")
         f.write(md + "\n")
     print(f"\n{md}\n\n[eval] wrote {args.output_md}")
 
@@ -320,9 +335,10 @@ def parse_args(argv=None):
     p.add_argument("--model_path", required=True)
     p.add_argument("--data_path", required=True)
     p.add_argument("--image_folder", default=None)
-    p.add_argument("--point_feat_root", default=None)
-    p.add_argument("--point_grid_size", default="24,24")
-    p.add_argument("--point_feature_dim", type=int, default=1152)
+    p.add_argument("--ocr_feat_root", default=None)
+    p.add_argument("--ocr_embed_dim", type=int, default=384)
+    p.add_argument("--ocr_vis_stat_dim", type=int, default=2)
+    p.add_argument("--image_aspect_ratio", default="square")
     p.add_argument("--conditions", nargs="+", default=list(CONDITIONS))
     p.add_argument("--conv_version", default="qwen2_instruct")
     p.add_argument("--max_samples", type=int, default=1000)
@@ -335,7 +351,6 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    parse_grid_size(args.point_grid_size)  # validate early
     run_eval(args)
 
 

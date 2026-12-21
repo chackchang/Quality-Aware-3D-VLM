@@ -1,4 +1,4 @@
-# Optional extensions for Quality-Aware-3D-VLM (UG-GRPO + serving benchmark).
+# Optional extensions for Quality-Aware-3D-VLM (OCR adapter + UG-GRPO + serving).
 #
 # The core training environment stays exactly as pinned in pyproject.toml
 # (transformers==4.40.1, torch, tokenizers==0.19.0, accelerate==0.27.2,
@@ -6,7 +6,12 @@
 #
 #     pip install -r requirements_ext.txt
 #
-# Nothing here is required to run the base OQPF SFT pipeline or its smoke tests.
+# Nothing here is required to run the base OCR SFT pipeline or its smoke tests.
+
+# --- Offline OCR feature preparation (real mode only) ---------------------
+# Needed by ``scripts/prepare_ocr_features.py`` to encode OCR text with the
+# frozen all-MiniLM-L6-v2 encoder. Dummy mode and all smoke tests work without it.
+# sentence-transformers>=2.2.0
 
 # --- UG-GRPO LoRA post-training -------------------------------------------
 # peft is already a core dependency (0.10.0); pinned again for clarity.

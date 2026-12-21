@@ -10,7 +10,7 @@ def _parse_grid(value):
         return (int(value[0]), int(value[1]))
     parts = str(value).lower().replace("x", ",").split(",")
     if len(parts) != 2:
-        raise ValueError(f"oqpf_grid_size must be 'H,W', got {value!r}")
+        raise ValueError(f"ocr_grid_size must be 'H,W', got {value!r}")
     return (int(parts[0]), int(parts[1]))
 
 class TinyLlavaConfig(PretrainedConfig):
@@ -47,7 +47,13 @@ class TinyLlavaConfig(PretrainedConfig):
         tune_type_connector = 'frozen',
         tune_type_vision_tower = 'frozen',
         tune_vision_tower_from_layer = -1,
-        
+        ocr_embed_dim = 384,
+        ocr_vis_stat_dim = 2,
+        ocr_hidden_dim = 256,
+        ocr_num_heads = 4,
+        ocr_grid_size = "24,24",
+        ocr_prune_threshold = 0.3,
+
         **kwargs
 
     ):
@@ -60,7 +66,13 @@ class TinyLlavaConfig(PretrainedConfig):
         self.tune_type_connector = tune_type_connector
         self.tune_type_vision_tower = tune_type_vision_tower
         self.tune_vision_tower_from_layer = tune_vision_tower_from_layer
-        
+        self.ocr_embed_dim = int(ocr_embed_dim)
+        self.ocr_vis_stat_dim = int(ocr_vis_stat_dim)
+        self.ocr_hidden_dim = int(ocr_hidden_dim)
+        self.ocr_num_heads = int(ocr_num_heads)
+        self.ocr_grid_size = _parse_grid(ocr_grid_size)
+        self.ocr_prune_threshold = float(ocr_prune_threshold)
+
         self.ignore_index = IGNORE_INDEX
         self.image_token_index = IMAGE_TOKEN_INDEX
         self.pad_token = pad_token
@@ -99,11 +111,13 @@ class TinyLlavaConfig(PretrainedConfig):
         self.tokenizer_model_max_length = getattr(config, 'model_max_length', 2048)
         self.tokenizer_padding_side = getattr(config, 'tokenizer_padding_side', 'right')
 
-        # OQPF / 3D connector settings (defaults match the Qwen2.5-3B setup).
-        self.point_hidden_size = getattr(config, 'point_hidden_size', 1152)
-        self.oqpf_hidden_dim = getattr(config, 'oqpf_hidden_dim', 256)
-        self.oqpf_latent_dim = getattr(config, 'oqpf_latent_dim', 128)
-        self.oqpf_grid_size = _parse_grid(getattr(config, 'oqpf_grid_size', (24, 24)))
+        # OCR region-context connector settings (defaults match Qwen2.5-3B).
+        self.ocr_embed_dim = int(getattr(config, 'ocr_embed_dim', 384))
+        self.ocr_vis_stat_dim = int(getattr(config, 'ocr_vis_stat_dim', 2))
+        self.ocr_hidden_dim = int(getattr(config, 'ocr_hidden_dim', 256))
+        self.ocr_num_heads = int(getattr(config, 'ocr_num_heads', 4))
+        self.ocr_grid_size = _parse_grid(getattr(config, 'ocr_grid_size', (24, 24)))
+        self.ocr_prune_threshold = float(getattr(config, 'ocr_prune_threshold', 0.3))
 
         self._load_text_config()
         self._load_vision_config()

@@ -3,17 +3,18 @@
 Two independent outputs are produced:
 
 **Table 1 – algorithm / safety robustness.**  ``EM@1``, ``BLEU-4``,
-``w_P_mean`` and a *Hallucination Rate* for three model variants
-(``MLP-3D (SFT)``, ``OQPF-gPoE (SFT)``, ``OQPF-gPoE (SFT + UG-GRPO)``) on the
-``Clean / Sparse-50% / Hole-Cutout`` conditions.
+``w_ocr_mean`` and a *Hallucination Rate* for three model variants
+(``MLP-OCR (SFT)``, ``OCR-Context (SFT)``, ``OCR-Context (SFT + UG-GRPO)``) on
+the ``clean / ocr_drop_50 / ocr_corrupt_50 / empty`` conditions.
 
 **Table 2 – inference performance.**  ``TTFT`` (ms), ``P50/P99`` end-to-end
 latency (ms), throughput (tokens/s), peak VRAM and KV-cache (GB) at batch sizes
 ``1 / 4 / 8`` for:
 
-* ``HF Native (fixed 576 tokens)`` – full multimodal sequence;
-* ``Dynamic Token Pruning`` – ``prune_background_tokens=True`` foreground
-  compression;
+* ``HF Native (576+M tokens)`` – full multimodal sequence;
+* ``Dynamic OCR Token Pruning`` – ``prune_ocr_tokens=True``: all 576 RGB tokens
+  are kept and OCR tokens with ``w_ocr < 0.3`` are dropped (all OCR tokens may
+  be dropped);
 * ``vLLM Engine`` when ``vllm`` imports, otherwise an explicitly labelled
   PyTorch fallback.
 
@@ -31,12 +32,12 @@ Usage::
 
     python scripts/benchmark_serving.py \
         --model_path checkpoints/qav3d-qwen2.5-3b-sft \
-        --baseline_model_path checkpoints/qav3d-qwen2.5-3b-mlp3d \
+        --baseline_model_path checkpoints/qav3d-qwen2.5-3b-mlp \
         --grpo_model_path checkpoints/qav3d-qwen2.5-3b-uggrpo \
-        --data_path data/scanqa_qav3d/scanqa_eval.json \
-        --image_folder data/scanqa_qav3d \
-        --point_feat_root data/scanqa_qav3d \
-        --conditions clean sparse_50 hole_cutout \
+        --data_path data/scanqa_ocr/scanqa_eval.json \
+        --image_folder data/scanqa_ocr \
+        --ocr_feat_root data/scanqa_ocr \
+        --conditions clean ocr_drop_50 ocr_corrupt_50 empty \
         --batch_sizes 1 4 8 --num_trials 20 --max_new_tokens 32 \
         --output_md benchmark_serving.md
 """
@@ -68,14 +69,15 @@ from train_grpo import _ensure_optional_deps, is_abstention, normalize_text  # n
 
 _ensure_optional_deps()
 
-from tinyllava.data.dataset_3d import (  # noqa: E402
-    LazySupervised3DDataset,
-    load_point_feature_pack,
+from tinyllava.data.dataset_ocr import (  # noqa: E402
+    LazySupervisedOCRDDataset,
+    load_ocr_feature_pack,
 )
 
 # Reuse the robustness-eval metric implementations and prompt builder.
 from eval_scanqa_robustness import (  # noqa: E402
     CONDITIONS,
+    OCR_MODEL_KEYS,
     _build_prompt,
     corpus_bleu4,
     exact_match,
@@ -132,11 +134,8 @@ def vllm_status():
         return False, None
 
 
-def _load_point_fields(dataset, sample) -> Dict[str, torch.Tensor]:
-    path = dataset._resolve_pack_path(sample.get("point_feat_path"))
-    if path is None:
-        return dataset._placeholder()
-    return load_point_feature_pack(path)
+def _load_ocr_fields(dataset, i: int) -> Dict[str, torch.Tensor]:
+    return dataset.get_ocr_fields(i)
 
 
 def _format_gb(value, note=""):
@@ -149,18 +148,33 @@ def _format_gb(value, note=""):
 # Table 1: algorithm / safety robustness comparison
 # ---------------------------------------------------------------------------
 
-def _point_weight_mean(model, item, device) -> float:
-    """Read ``w_P_mean`` from the model, with an mlp_3d fallback."""
+def _ocr_weight_mean(model, ocr_fields=None) -> float:
+    """Read ``w_ocr_mean`` from the model, with raw-confidence fallback."""
     stats = getattr(model, "last_uncertainty_stats", {}) or {}
-    if "w_P_mean" in stats:
-        return float(stats["w_P_mean"])
+    if "w_ocr_mean" in stats:
+        return float(stats["w_ocr_mean"])
     aux = getattr(getattr(model, "connector", None), "last_aux_out", {}) or {}
-    has = aux.get("has_point")
-    if has is None:
-        has = item.get("token_has_point")
-    if has is None:
+    w = aux.get("w_ocr")
+    if w is not None:
+        mask = aux.get("ocr_mask")
+        if mask is None and ocr_fields is not None:
+            mask = ocr_fields.get("ocr_mask")
+        if mask is not None:
+            mask = mask.to(w.device).to(torch.bool)
+            if mask.shape == w.shape and bool(mask.any()):
+                wf = w.detach().float()
+                return float(
+                    (wf * mask.to(wf.dtype)).sum()
+                    / mask.to(wf.dtype).sum().clamp_min(1.0)
+                )
+        elif w.numel() > 0:
+            return float(w.float().mean())
         return 0.0
-    return float(has.to(torch.float32).mean())
+    if ocr_fields is not None and "ocr_conf" in ocr_fields:
+        conf = ocr_fields["ocr_conf"]
+        if conf.numel() > 0:
+            return float(conf.float().mean())
+    return 0.0
 
 
 @torch.no_grad()
@@ -177,12 +191,16 @@ def evaluate_variant_on_condition(
 ) -> Dict[str, float]:
     """Generate answers for one variant/condition and compute Table-1 metrics."""
     model.eval()
-    preds, refs_all, w_points = [], [], []
+    preds, refs_all, w_ocrs = [], [], []
     halluc = []
     n = min(len(dataset), max_samples)
     for i in range(n):
         sample = dataset.list_data_dict[i]
-        item = _load_point_fields(dataset, sample)
+        ocr_fields = _load_ocr_fields(dataset, i)
+        ocr_kwargs = {
+            key: ocr_fields[key].unsqueeze(0).to(device)
+            for key in OCR_MODEL_KEYS
+        }
 
         from PIL import Image
 
@@ -201,10 +219,7 @@ def evaluate_variant_on_condition(
             inputs=input_ids,
             images=image.unsqueeze(0),
             attention_mask=torch.ones_like(input_ids),
-            pt_tokens=item["pt_tokens"].unsqueeze(0).to(device),
-            patch_coords=item["patch_coords"].unsqueeze(0).to(device),
-            token_mask=item["token_mask"].unsqueeze(0).to(device),
-            token_has_point=item["token_has_point"].unsqueeze(0).to(device),
+            **ocr_kwargs,
             max_new_tokens=max_new_tokens,
             do_sample=False,
             num_beams=1,
@@ -219,7 +234,7 @@ def evaluate_variant_on_condition(
         preds.append(text)
         refs_all.append(refs)
 
-        w_points.append(_point_weight_mean(model, item, device))
+        w_ocrs.append(_ocr_weight_mean(model, ocr_fields))
         # Hallucination = confident wrong answer (wrong, non-empty, not abstaining)
         abst = is_abstention(text)
         wrong = not exact_match(text, refs)
@@ -231,14 +246,14 @@ def evaluate_variant_on_condition(
         "n": len(preds),
         "em": em,
         "bleu4": corpus_bleu4(preds, refs_all),
-        "w_P_mean": sum(w_points) / max(1, len(w_points)),
+        "w_ocr_mean": sum(w_ocrs) / max(1, len(w_ocrs)),
         "hallucination_rate": sum(halluc) / max(1, len(halluc)),
     }
 
 
 def _dataset_for_condition(dataset, condition: str):
     data_args = copy.copy(dataset.data_args)
-    data_args.point_condition = condition
+    data_args.ocr_condition = condition
     return type(dataset)(
         data_path=dataset.data_args.data_path,
         tokenizer=dataset.tokenizer,
@@ -272,9 +287,9 @@ def build_table1(
             rows.append(row)
             if verbose:
                 print(
-                    f"[table1] {label:28s} {condition:12s} "
+                    f"[table1] {label:28s} {condition:16s} "
                     f"EM@1={row['em']:.3f} BLEU-4={row['bleu4']:.2f} "
-                    f"w_P={row['w_P_mean']:.4f} halluc={row['hallucination_rate']:.3f}"
+                    f"w_ocr={row['w_ocr_mean']:.4f} halluc={row['hallucination_rate']:.3f}"
                 )
     return {"rows": rows, "markdown": render_table1(rows)}
 
@@ -283,13 +298,13 @@ def render_table1(rows: Sequence[Dict]) -> str:
     lines = [
         "### Table 1 — Algorithm & Safety Robustness",
         "",
-        "| Model | Condition | N | EM@1 | BLEU-4 | w_P_mean | Hallucination Rate |",
+        "| Model | Condition | N | EM@1 | BLEU-4 | w_ocr_mean | Hallucination Rate |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
         lines.append(
             f"| {r['model']} | {r['condition']} | {r['n']} | {r['em']:.3f} | "
-            f"{r['bleu4']:.3f} | {r['w_P_mean']:.4f} | {r['hallucination_rate']:.3f} |"
+            f"{r['bleu4']:.3f} | {r['w_ocr_mean']:.4f} | {r['hallucination_rate']:.3f} |"
         )
     return "\n".join(lines)
 
@@ -301,7 +316,7 @@ def render_table1(rows: Sequence[Dict]) -> str:
 def make_bench_batch(dataset, device: str, batch_size: int) -> Dict[str, torch.Tensor]:
     """Take one real sample and replicate it to form a batch."""
     sample = dataset.list_data_dict[0]
-    item = _load_point_fields(dataset, sample)
+    ocr_fields = _load_ocr_fields(dataset, 0)
     from PIL import Image
 
     image = Image.open(
@@ -319,27 +334,24 @@ def make_bench_batch(dataset, device: str, batch_size: int) -> Dict[str, torch.T
     def rep(t):
         return t.expand(batch_size, *t.shape[1:]).contiguous()
 
-    return {
+    batch = {
         "input_ids": rep(input_ids),
         "images": rep(image.unsqueeze(0)),
         "attention_mask": torch.ones_like(rep(input_ids)),
-        "pt_tokens": rep(item["pt_tokens"].unsqueeze(0).to(device)),
-        "patch_coords": rep(item["patch_coords"].unsqueeze(0).to(device)),
-        "token_mask": rep(item["token_mask"].unsqueeze(0).to(device)),
-        "token_has_point": rep(item["token_has_point"].unsqueeze(0).to(device)),
     }
+    for key in OCR_MODEL_KEYS:
+        batch[key] = rep(ocr_fields[key].unsqueeze(0).to(device))
+    return batch
 
 
 def _generate_once(model, batch, prune: bool, max_new_tokens: int, device: str):
+    ocr_kwargs = {key: batch[key] for key in OCR_MODEL_KEYS if key in batch}
     return model.generate(
         inputs=batch["input_ids"],
         images=batch["images"],
         attention_mask=batch["attention_mask"],
-        pt_tokens=batch["pt_tokens"],
-        patch_coords=batch["patch_coords"],
-        token_mask=batch["token_mask"],
-        token_has_point=batch["token_has_point"],
-        prune_background_tokens=prune,
+        **ocr_kwargs,
+        prune_ocr_tokens=prune,
         max_new_tokens=max_new_tokens,
         do_sample=False,
         num_beams=1,
@@ -436,12 +448,12 @@ def build_table2(
 ) -> Dict[str, object]:
     rows = []
     rows += benchmark_mode(
-        model, tokenizer, dataset, mode="HF Native (fixed 576)",
+        model, tokenizer, dataset, mode="HF Native (576+M)",
         prune=False, batch_sizes=batch_sizes, num_trials=num_trials,
         max_new_tokens=max_new_tokens, device=device,
     )
     rows += benchmark_mode(
-        model, tokenizer, dataset, mode="Dynamic Token Pruning",
+        model, tokenizer, dataset, mode="Dynamic OCR Token Pruning",
         prune=True, batch_sizes=batch_sizes, num_trials=num_trials,
         max_new_tokens=max_new_tokens, device=device,
     )
@@ -497,13 +509,13 @@ def run_both_tables(
     max_new_tokens: int = 16,
     device: str = "cpu",
     primary_label: Optional[str] = None,
-    bench_condition: str = "hole_cutout",
+    bench_condition: str = "ocr_corrupt_50",
 ) -> Dict[str, object]:
     """Run Table 1 then Table 2 and return rows + Markdown for each.
 
-    Table 2 is measured on ``bench_condition`` (default ``hole_cutout``) so the
-    foreground-pruning path is exercised on a realistic partially-empty grid. If
-    that condition is unavailable in the data, the supplied ``dataset`` is used.
+    Table 2 is measured on ``bench_condition`` so the OCR-token pruning path is
+    exercised on a condition with OCR boxes. If that condition is unavailable in
+    the data, the supplied ``dataset`` is used.
     """
     table1 = build_table1(
         model_specs, dataset, template, conditions=conditions,
@@ -520,7 +532,7 @@ def run_both_tables(
         try:
             candidate = _dataset_for_condition(dataset, bench_condition)
             # Validate that the condition actually resolves before using it.
-            _load_point_fields(candidate, candidate.list_data_dict[0])
+            _load_ocr_fields(candidate, 0)
             bench_dataset = candidate
         except Exception as exc:
             print(f"[table2] condition {bench_condition!r} unavailable ({exc}); "
@@ -536,7 +548,7 @@ def run_both_tables(
 
 def write_tables(result: Dict, output_md: str):
     body = (
-        "# Quality-Aware 3D-VLM Evaluation Tables\n\n"
+        "# Quality-Aware OCR-VLM Evaluation Tables\n\n"
         f"{result['table1']['markdown']}\n\n"
         f"{result['table2']['markdown']}\n"
     )
@@ -554,9 +566,9 @@ def _build_real_specs(args):
 
     specs = []
     for label, path in (
-        ("MLP-3D (SFT)", args.baseline_model_path),
-        ("OQPF-gPoE (SFT)", args.model_path),
-        ("OQPF-gPoE (SFT + UG-GRPO)", args.grpo_model_path),
+        ("MLP-OCR (SFT)", args.baseline_model_path),
+        ("OCR-Context (SFT)", args.model_path),
+        ("OCR-Context (SFT + UG-GRPO)", args.grpo_model_path),
     ):
         if not path:
             continue
@@ -574,11 +586,11 @@ def _build_tiny_specs(args):
     grid = (8, 8)
     specs = []
     for label, connector in (
-        ("MLP-3D (SFT)", "mlp_3d"),
-        ("OQPF-gPoE (SFT)", "oqpf_gpoe"),
-        ("OQPF-gPoE (SFT + UG-GRPO)", "oqpf_gpoe"),
+        ("MLP-OCR (SFT)", "mlp_ocr"),
+        ("OCR-Context (SFT)", "ocr_context"),
+        ("OCR-Context (SFT + UG-GRPO)", "ocr_context"),
     ):
-        model = fx.build_tiny_model(connector, grid_size=grid, point_dim=fx.POINT_DIM)
+        model = fx.build_tiny_model(connector, grid_size=grid)
         model.eval()
         specs.append({"label": label, "model": model, "tokenizer": model.tokenizer})
     return specs
@@ -590,30 +602,32 @@ def _tiny_dataset(args, spec):
     data_args = SimpleNamespace(
         data_path=args.data_path,
         image_folder=args.image_folder,
-        image_aspect_ratio="square",
+        image_aspect_ratio=args.image_aspect_ratio,
         image_processor=fx._DummyImageProcessor(),
         is_multimodal=True,
         conv_version=args.conv_version,
-        point_feat_root=args.point_feat_root,
-        point_condition="clean",
-        point_grid_size=args.point_grid_size,
-        point_feature_dim=args.point_feature_dim,
+        is_ocr=True,
+        ocr_feat_root=args.ocr_feat_root,
+        ocr_condition="clean",
+        ocr_embed_dim=args.ocr_embed_dim,
+        ocr_vis_stat_dim=args.ocr_vis_stat_dim,
     )
-    return LazySupervised3DDataset(
+    return LazySupervisedOCRDDataset(
         data_path=args.data_path, tokenizer=spec["tokenizer"], data_args=data_args
     )
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Serving benchmark + paper tables")
-    p.add_argument("--model_path", default=None, help="OQPF-gPoE SFT checkpoint")
-    p.add_argument("--baseline_model_path", default=None, help="mlp_3d SFT checkpoint")
+    p.add_argument("--model_path", default=None, help="OCR-Context SFT checkpoint")
+    p.add_argument("--baseline_model_path", default=None, help="mlp_ocr SFT checkpoint")
     p.add_argument("--grpo_model_path", default=None, help="UG-GRPO checkpoint")
     p.add_argument("--data_path", required=True)
     p.add_argument("--image_folder", default=None)
-    p.add_argument("--point_feat_root", default=None)
-    p.add_argument("--point_grid_size", default="24,24")
-    p.add_argument("--point_feature_dim", type=int, default=1152)
+    p.add_argument("--ocr_feat_root", default=None)
+    p.add_argument("--ocr_embed_dim", type=int, default=384)
+    p.add_argument("--ocr_vis_stat_dim", type=int, default=2)
+    p.add_argument("--image_aspect_ratio", default="square")
     p.add_argument("--conv_version", default="qwen2_instruct")
     p.add_argument("--conditions", nargs="+", default=list(CONDITIONS))
     p.add_argument("--batch_sizes", nargs="+", type=int, default=[1, 4, 8])
@@ -647,7 +661,7 @@ def main(argv=None):
         max_samples=args.max_samples,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
-        primary_label="OQPF-gPoE (SFT)",
+        primary_label="OCR-Context (SFT)",
     )
     write_tables(result, args.output_md)
     return result
@@ -657,18 +671,19 @@ def _build_real_dataset(args, spec):
     data_args = SimpleNamespace(
         data_path=args.data_path,
         image_folder=args.image_folder or str(Path(args.data_path).parent),
-        image_aspect_ratio="square",
+        image_aspect_ratio=args.image_aspect_ratio,
         image_processor=getattr(spec["model"].vision_tower, "_image_processor", None),
         is_multimodal=True,
         conv_version=args.conv_version,
-        point_feat_root=args.point_feat_root or str(Path(args.data_path).parent),
-        point_condition="clean",
-        point_grid_size=args.point_grid_size,
-        point_feature_dim=args.point_feature_dim,
+        is_ocr=True,
+        ocr_feat_root=args.ocr_feat_root or str(Path(args.data_path).parent),
+        ocr_condition="clean",
+        ocr_embed_dim=args.ocr_embed_dim,
+        ocr_vis_stat_dim=args.ocr_vis_stat_dim,
     )
     if data_args.image_processor is None:
         raise SystemExit("vision tower exposes no image processor")
-    return LazySupervised3DDataset(
+    return LazySupervisedOCRDDataset(
         data_path=args.data_path, tokenizer=spec["tokenizer"], data_args=data_args
     )
 

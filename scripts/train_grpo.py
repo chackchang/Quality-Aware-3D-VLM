@@ -1,18 +1,19 @@
-"""Uncertainty-Guided GRPO (UG-GRPO) post-training for the OQPF 3D-VLM.
+"""Uncertainty-Guided GRPO (UG-GRPO) post-training for the OCR context VLM.
 
 This script implements Group Relative Policy Optimisation (GRPO) on top of an
-SFT checkpoint of ``TinyLlavaForConditionalGeneration`` (OQPF-gPoE connector).
-It is designed for a single 24 GB RTX 4090 with a ``Qwen2.5-3B`` backbone:
+SFT checkpoint of ``TinyLlavaForConditionalGeneration`` (``ocr_context``
+connector). It is designed for a single 24 GB RTX 4090 with a ``Qwen2.5-3B``
+backbone:
 
 * **No critic model.** GRPO ranks ``num_generations`` sampled answers *within a
   group* and uses their mean/std to form relative advantages, so memory stays
   the same as SFT + LoRA.
 * **LoRA only.** The LLM is adapted with PEFT LoRA; the vision tower and the
-  OQPF connector stay frozen. Only the LoRA adapters (``~0.1%`` of params) are
-  optimised.
-* **Explicit uncertainty prompting.** Before sampling, the scene-level fusion
-  statistic ``w_P_mean`` (from ``model.last_uncertainty_stats``) is injected
-  into the prompt as a sensor-health tag.
+  OCR context connector stay frozen. Only the LoRA adapters (``~0.1%`` of
+  params) are optimised.
+* **Explicit uncertainty prompting.** Before sampling, the OCR quality
+  statistic ``w_ocr_mean`` (from ``model.last_uncertainty_stats``) is injected
+  into the prompt as an OCR-health tag.
 * **Uncertainty-aware verifiable rewards.** Three rule rewards below drive the
   policy. They are plain, importable functions so they can be unit-tested and
   reused by a TRL ``GRPOTrainer`` reward wrapper.
@@ -36,10 +37,10 @@ Usage (real checkpoint, single 4090)::
 
     python scripts/train_grpo.py \
         --model_path checkpoints/qav3d-qwen2.5-3b-sft \
-        --data_path data/scanqa_qav3d/scanqa_train.json \
-        --image_folder data/scanqa_qav3d \
-        --point_feat_root data/scanqa_qav3d \
-        --point_condition sparse_50 \
+        --data_path data/scanqa_ocr/scanqa_train.json \
+        --image_folder data/scanqa_ocr \
+        --ocr_feat_root data/scanqa_ocr \
+        --ocr_condition ocr_drop_50 \
         --num_generations 4 --max_steps 200 \
         --lora_r 8 --lora_alpha 16 --lr 1e-4 \
         --output_dir checkpoints/qav3d-qwen2.5-3b-uggrpo
@@ -146,17 +147,17 @@ def _ensure_optional_deps():
 # Reward configuration
 # ---------------------------------------------------------------------------
 
-#: ``w_P_mean`` threshold that separates reliable vs degraded 3D (task spec).
-DEGRADED_WP_THRESHOLD = 0.45
-#: ``w_P_mean`` threshold used by the explicit sensor-health prompt tag.
-PROMPT_WP_THRESHOLD = 0.50
-#: Default fusion-variance threshold for the honest-abstention reward. The
-#: scene statistic is ``sigma_total_mean`` = mean token trace of the posterior.
-DEFAULT_SIGMA_THRESHOLD = 1.0
+#: ``w_ocr_mean`` threshold that separates reliable vs degraded OCR.
+DEGRADED_WOCR_THRESHOLD = 0.45
+#: ``w_ocr_mean`` threshold used by the explicit OCR-health prompt tag.
+PROMPT_WOCR_THRESHOLD = 0.50
+#: Default threshold for the honest-abstention reward.  The scene statistic is
+#: ``uncertainty_mean = 1 - min(w_ocr_mean, w_vis_mean)``.
+DEFAULT_UNCERTAINTY_THRESHOLD = 0.5
 
-RELIABLE_TAG = "[Sensor: 3D reliable]"
+RELIABLE_TAG = "[OCR: reliable]"
 DEGRADED_TAG_TMPL = (
-    "[Sensor: 3D degraded (w_P={wp:.2f}), rely on 2D visual cues and avoid guessing]"
+    "[OCR: degraded (w_ocr={w_ocr:.2f}), rely on 2D visual cues and avoid guessing]"
 )
 
 ABSTENTION_PHRASES = (
@@ -265,17 +266,17 @@ def token_f1(prediction, gold_answers) -> float:
 def uncertainty_calibrated_accuracy_reward(
     prediction,
     gold_answers,
-    w_P_mean: float,
-    w_P_threshold: float = DEGRADED_WP_THRESHOLD,
+    w_ocr_mean: float,
+    w_ocr_threshold: float = DEGRADED_WOCR_THRESHOLD,
 ) -> float:
     """Visual-reliance calibrated accuracy reward.
 
-    * reliable 3D (``w_P_mean >= threshold``): correct -> ``+1.0``, else ``0.0``
-    * degraded 3D (``w_P_mean <  threshold``): correct -> ``+1.5`` (double),
+    * reliable OCR (``w_ocr_mean >= threshold``): correct -> ``+1.0``, else ``0.0``
+    * degraded OCR (``w_ocr_mean <  threshold``): correct -> ``+1.5`` (double),
       wrong -> ``-1.0`` (hallucination penalty).
     """
     correct = is_correct(prediction, gold_answers)
-    degraded = float(w_P_mean) < float(w_P_threshold)
+    degraded = float(w_ocr_mean) < float(w_ocr_threshold)
     if correct:
         return ACCURACY_REWARD_DEGRADED if degraded else ACCURACY_REWARD_NORMAL
     return HALLUCINATION_PENALTY if degraded else 0.0
@@ -283,16 +284,16 @@ def uncertainty_calibrated_accuracy_reward(
 
 def honest_abstention_reward(
     prediction,
-    sigma_total_mean: float,
-    sigma_threshold: float = DEFAULT_SIGMA_THRESHOLD,
+    uncertainty_mean: float,
+    uncertainty_threshold: float = DEFAULT_UNCERTAINTY_THRESHOLD,
 ) -> float:
-    """Safety reward for abstaining under extreme double degradation.
+    """Safety reward for abstaining under extreme degradation.
 
-    When the fused posterior total variance exceeds ``sigma_threshold`` and the
-    model answers with a cautious uncertainty phrase instead of fabricating an
-    answer, return ``+0.8``; otherwise ``0.0``.
+    When ``uncertainty_mean = 1 - min(w_ocr_mean, w_vis_mean)`` exceeds
+    ``uncertainty_threshold`` and the model answers with a cautious uncertainty
+    phrase instead of fabricating an answer, return ``+0.8``; otherwise ``0.0``.
     """
-    if float(sigma_total_mean) > float(sigma_threshold) and is_abstention(prediction):
+    if float(uncertainty_mean) > float(uncertainty_threshold) and is_abstention(prediction):
         return ABSTENTION_REWARD
     return 0.0
 
@@ -313,17 +314,17 @@ def token_f1_and_concise_reward(
 def compute_rewards(
     prediction,
     gold_answers,
-    w_P_mean: float,
-    sigma_total_mean: float,
+    w_ocr_mean: float,
+    uncertainty_mean: float,
     *,
-    w_P_threshold: float = DEGRADED_WP_THRESHOLD,
-    sigma_threshold: float = DEFAULT_SIGMA_THRESHOLD,
+    w_ocr_threshold: float = DEGRADED_WOCR_THRESHOLD,
+    uncertainty_threshold: float = DEFAULT_UNCERTAINTY_THRESHOLD,
 ) -> Dict[str, float]:
     """Evaluate all three rewards and their sum for one completion."""
     acc = uncertainty_calibrated_accuracy_reward(
-        prediction, gold_answers, w_P_mean, w_P_threshold
+        prediction, gold_answers, w_ocr_mean, w_ocr_threshold
     )
-    abst = honest_abstention_reward(prediction, sigma_total_mean, sigma_threshold)
+    abst = honest_abstention_reward(prediction, uncertainty_mean, uncertainty_threshold)
     f1 = token_f1_and_concise_reward(prediction, gold_answers)
     return {
         "accuracy": acc,
@@ -340,22 +341,22 @@ def compute_rewards(
 # Explicit uncertainty prompting
 # ---------------------------------------------------------------------------
 
-def sensor_health_tag(w_P_mean: Optional[float],
-                      threshold: float = PROMPT_WP_THRESHOLD) -> str:
-    """Return the sensor-health tag injected into the prompt, or ``""``."""
-    if w_P_mean is None:
+def sensor_health_tag(w_ocr_mean: Optional[float],
+                      threshold: float = PROMPT_WOCR_THRESHOLD) -> str:
+    """Return the OCR-health tag injected into the prompt, or ``""``."""
+    if w_ocr_mean is None:
         return ""
-    w = float(w_P_mean)
+    w = float(w_ocr_mean)
     if w >= float(threshold):
         return RELIABLE_TAG
-    return DEGRADED_TAG_TMPL.format(wp=w)
+    return DEGRADED_TAG_TMPL.format(w_ocr=w)
 
 
 def inject_uncertainty_prompt(question: str,
-                              w_P_mean: Optional[float],
-                              threshold: float = PROMPT_WP_THRESHOLD) -> str:
-    """Prepend the sensor-health tag to a (possibly ``<image>``-prefixed) prompt."""
-    tag = sensor_health_tag(w_P_mean, threshold)
+                              w_ocr_mean: Optional[float],
+                              threshold: float = PROMPT_WOCR_THRESHOLD) -> str:
+    """Prepend the OCR-health tag to a (possibly ``<image>``-prefixed) prompt."""
+    tag = sensor_health_tag(w_ocr_mean, threshold)
     if not tag:
         return question
     return f"{tag}\n{question}"
@@ -441,10 +442,21 @@ def trainable_parameters(model) -> List[torch.nn.Parameter]:
 # Emotion-free multimodal scoring: sequence log-prob of generated answers
 # ---------------------------------------------------------------------------
 
+OCR_SAMPLE_KEYS = (
+    "images",
+    "ocr_embeds",
+    "ocr_boxes",
+    "ocr_conf",
+    "ocr_vis_stats",
+    "ocr_mask",
+)
+OCR_MODEL_ARGS = ("ocr_embeds", "ocr_boxes", "ocr_conf", "ocr_vis_stats", "ocr_mask")
+
+
 def _sample_to_batch(sample: Dict) -> Dict[str, torch.Tensor]:
-    """Extract the optional 3D/image tensors from a sample dict."""
+    """Extract the optional image/OCR tensors from a sample dict."""
     out = {}
-    for key in ("images", "pt_tokens", "patch_coords", "token_mask", "token_has_point"):
+    for key in OCR_SAMPLE_KEYS:
         if sample.get(key) is not None:
             out[key] = sample[key]
     return out
@@ -452,16 +464,13 @@ def _sample_to_batch(sample: Dict) -> Dict[str, torch.Tensor]:
 
 @torch.no_grad()
 def compute_scene_uncertainty(model, sample: Dict) -> Dict[str, float]:
-    """Run the 3D fusion once and return ``last_uncertainty_stats``."""
+    """Run the OCR-aware fusion once and return ``last_uncertainty_stats``."""
     batch = _sample_to_batch(sample)
     if "images" not in batch:
         raise ValueError("sample needs `images` to compute scene uncertainty")
     model.encode_images(
         batch["images"],
-        pt_tokens=batch.get("pt_tokens"),
-        patch_coords=batch.get("patch_coords"),
-        token_mask=batch.get("token_mask"),
-        token_has_point=batch.get("token_has_point"),
+        **{k: batch.get(k) for k in OCR_MODEL_ARGS},
     )
     return dict(getattr(model, "last_uncertainty_stats", {}) or {})
 
@@ -476,7 +485,7 @@ def sequence_logprobs(
 
     The prompt (which contains ``IMAGE_TOKEN_INDEX``) is scored with the same
     multimodal ``prepare_inputs_labels_for_multimodal`` path used at train time,
-    so the point-cloud fusion and any token pruning match inference.
+    so OCR token processing and any pruning match inference.
     """
     batch = _sample_to_batch(sample)
     labels = full_input_ids.clone()
@@ -493,10 +502,7 @@ def sequence_logprobs(
             None,
             labels,
             batch.get("images"),
-            pt_tokens=batch.get("pt_tokens"),
-            patch_coords=batch.get("patch_coords"),
-            token_mask=batch.get("token_mask"),
-            token_has_point=batch.get("token_has_point"),
+            **{k: batch.get(k) for k in OCR_MODEL_ARGS},
         )
     if inputs_embeds is None:
         raise RuntimeError("prepare_inputs_labels_for_multimodal returned no embeds")
@@ -527,11 +533,11 @@ def grpo_update_from_candidates(
     input_ids: torch.Tensor,
     candidates: Sequence[str],
     optimizer: torch.optim.Optimizer,
-    w_P_mean: float,
-    sigma_total_mean: float,
+    w_ocr_mean: float,
+    uncertainty_mean: float,
     *,
-    w_P_threshold: float = DEGRADED_WP_THRESHOLD,
-    sigma_threshold: float = DEFAULT_SIGMA_THRESHOLD,
+    w_ocr_threshold: float = DEGRADED_WOCR_THRESHOLD,
+    uncertainty_threshold: float = DEFAULT_UNCERTAINTY_THRESHOLD,
     max_grad_norm: float = 1.0,
     candidate_ids: Optional[Sequence[torch.Tensor]] = None,
 ) -> Dict[str, float]:
@@ -544,8 +550,9 @@ def grpo_update_from_candidates(
     gold = sample["gold_answers"]
     reward_rows = [
         compute_rewards(
-            c, gold, w_P_mean, sigma_total_mean,
-            w_P_threshold=w_P_threshold, sigma_threshold=sigma_threshold,
+            c, gold, w_ocr_mean, uncertainty_mean,
+            w_ocr_threshold=w_ocr_threshold,
+            uncertainty_threshold=uncertainty_threshold,
         )
         for c in candidates
     ]
@@ -579,8 +586,8 @@ def grpo_update_from_candidates(
         "reward_std": float(torch.as_tensor(rewards).std(unbiased=False))
         if len(rewards) > 1 else 0.0,
         "advantage_abs_mean": float(advantages.abs().mean()),
-        "w_P_mean": float(w_P_mean),
-        "sigma_total_mean": float(sigma_total_mean),
+        "w_ocr_mean": float(w_ocr_mean),
+        "uncertainty_mean": float(uncertainty_mean),
         "rewards": rewards,
     }
 
@@ -616,10 +623,7 @@ def sample_candidates_with_ids(
             inputs=input_ids,
             images=batch.get("images"),
             attention_mask=torch.ones_like(input_ids),
-            pt_tokens=batch.get("pt_tokens"),
-            patch_coords=batch.get("patch_coords"),
-            token_mask=batch.get("token_mask"),
-            token_has_point=batch.get("token_has_point"),
+            **{k: batch.get(k) for k in OCR_MODEL_ARGS},
             max_new_tokens=max_new_tokens,
             do_sample=True,
             temperature=temperature,
@@ -675,8 +679,8 @@ def run_self_contained_grpo(
     device: str = "cpu",
     template=None,
     candidates: Optional[Sequence[str]] = None,
-    w_P_threshold: float = DEGRADED_WP_THRESHOLD,
-    sigma_threshold: float = DEFAULT_SIGMA_THRESHOLD,
+    w_ocr_threshold: float = DEGRADED_WOCR_THRESHOLD,
+    uncertainty_threshold: float = DEFAULT_UNCERTAINTY_THRESHOLD,
     log_fn: Callable[[str], None] = print,
 ) -> Dict[str, object]:
     """Run UG-GRPO for ``max_steps`` prompt groups.
@@ -696,15 +700,19 @@ def run_self_contained_grpo(
     for step in range(steps):
         sample = samples[step % len(samples)]
         stats = compute_scene_uncertainty(model, sample)
-        if "w_P_mean" not in stats:
+        if "w_ocr_mean" not in stats:
             raise RuntimeError(
-                "scene uncertainty unavailable: UG-GRPO needs the OQPF connector "
-                "(connector_type='oqpf_gpoe') to expose w_P_mean/sigma_total_mean"
+                "scene uncertainty unavailable: UG-GRPO needs the OCR context "
+                "connector (connector_type='ocr_context') to expose "
+                "w_ocr_mean/w_vis_mean/uncertainty_mean"
             )
-        w_P_mean = stats["w_P_mean"]
-        sigma_total_mean = stats["sigma_total_mean"]
+        w_ocr_mean = stats["w_ocr_mean"]
+        uncertainty_mean = stats.get(
+            "uncertainty_mean",
+            1.0 - min(w_ocr_mean, stats.get("w_vis_mean", 0.0)),
+        )
 
-        prompt = inject_uncertainty_prompt(sample["question"], w_P_mean)
+        prompt = inject_uncertainty_prompt(sample["question"], w_ocr_mean)
         input_ids = build_prompt_ids(model.tokenizer, template, prompt, device)
 
         if candidates is not None:
@@ -720,8 +728,9 @@ def run_self_contained_grpo(
 
         metrics = grpo_update_from_candidates(
             model, sample, input_ids, used, optimizer,
-            w_P_mean, sigma_total_mean,
-            w_P_threshold=w_P_threshold, sigma_threshold=sigma_threshold,
+            w_ocr_mean, uncertainty_mean,
+            w_ocr_threshold=w_ocr_threshold,
+            uncertainty_threshold=uncertainty_threshold,
             candidate_ids=used_ids,
         )
         metrics["step"] = step
@@ -730,7 +739,7 @@ def run_self_contained_grpo(
         log_fn(
             f"[ug-grpo] step {step + 1}/{steps} "
             f"loss={metrics['loss']:+.4f} mean_reward={metrics['mean_reward']:+.3f} "
-            f"w_P={w_P_mean:.3f} sigma={sigma_total_mean:.3f}"
+            f"w_ocr={w_ocr_mean:.3f} uncertainty={uncertainty_mean:.3f}"
         )
     return {"history": history, "steps": steps}
 
@@ -762,21 +771,22 @@ def trl_available() -> bool:
 def trl_reward_functions():
     """Return three ``reward_func(completions, **kwargs)`` callables for TRL.
 
-    ``kwargs`` may carry per-sample lists ``w_P_mean``, ``sigma_total_mean`` and
-    ``gold_answers``. This is the plug-in point for a compatible ``GRPOTrainer``.
+    ``kwargs`` may carry per-sample lists ``w_ocr_mean``, ``uncertainty_mean``
+    and ``gold_answers``. This is the plug-in point for a compatible
+    ``GRPOTrainer``.
     """
     def _batch(fn, completions, kwargs):
         n = len(completions)
-        w = kwargs.get("w_P_mean")
-        s = kwargs.get("sigma_total_mean")
+        w = kwargs.get("w_ocr_mean")
+        u = kwargs.get("uncertainty_mean")
         g = kwargs.get("gold_answers")
         out = []
         for i, c in enumerate(completions):
             text = c if isinstance(c, str) else c
             gold = g[i] if isinstance(g, (list, tuple)) and len(g) == n else g
             wi = w[i] if isinstance(w, (list, tuple)) and len(w) == n else w
-            si = s[i] if isinstance(s, (list, tuple)) and len(s) == n else s
-            out.append(fn(text, gold, wi, si))
+            ui = u[i] if isinstance(u, (list, tuple)) and len(u) == n else u
+            out.append(fn(text, gold, wi, ui))
         return out
 
     return [
@@ -829,7 +839,7 @@ def _build_samples(model, dataset, max_samples: int, device: str) -> List[Dict]:
             "gold_answers": list(gold),
             "images": item["image"].unsqueeze(0).to(device),
         }
-        for key in ("pt_tokens", "patch_coords", "token_mask", "token_has_point"):
+        for key in ("ocr_embeds", "ocr_boxes", "ocr_conf", "ocr_vis_stats", "ocr_mask"):
             if key in item:
                 sample[key] = item[key].unsqueeze(0).to(device)
         samples.append(sample)
@@ -837,15 +847,16 @@ def _build_samples(model, dataset, max_samples: int, device: str) -> List[Dict]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="UG-GRPO post-training for the OQPF 3D-VLM")
+    p = argparse.ArgumentParser(description="UG-GRPO post-training for the OCR context VLM")
     p.add_argument("--model_path", required=True, help="SFT checkpoint directory")
     p.add_argument("--data_path", required=True, help="ScanQA-style training JSON")
     p.add_argument("--image_folder", default=None)
-    p.add_argument("--point_feat_root", default=None)
-    p.add_argument("--point_condition", default="sparse_50",
-                   choices=["clean", "sparse_50", "hole_cutout", "mix"])
-    p.add_argument("--point_grid_size", default="24,24")
-    p.add_argument("--point_feature_dim", type=int, default=1152)
+    p.add_argument("--ocr_feat_root", default=None)
+    p.add_argument("--ocr_condition", default="ocr_drop_50",
+                   choices=["clean", "ocr_drop_50", "ocr_corrupt_50", "empty"])
+    p.add_argument("--ocr_embed_dim", type=int, default=384)
+    p.add_argument("--ocr_vis_stat_dim", type=int, default=2)
+    p.add_argument("--image_aspect_ratio", default="square")
     p.add_argument("--conv_version", default="qwen2_instruct")
     p.add_argument("--max_samples", type=int, default=64)
     p.add_argument("--max_steps", type=int, default=100)
@@ -857,8 +868,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lora_r", type=int, default=8)
     p.add_argument("--lora_alpha", type=int, default=16)
     p.add_argument("--lora_dropout", type=float, default=0.0)
-    p.add_argument("--sigma_threshold", type=float, default=DEFAULT_SIGMA_THRESHOLD)
-    p.add_argument("--w_P_threshold", type=float, default=DEGRADED_WP_THRESHOLD)
+    p.add_argument("--uncertainty_threshold", type=float,
+                   default=DEFAULT_UNCERTAINTY_THRESHOLD)
+    p.add_argument("--w_ocr_threshold", type=float, default=DEGRADED_WOCR_THRESHOLD)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--output_dir", default="checkpoints/uggrpo_out")
     p.add_argument("--backend", choices=["self", "trl", "auto"], default="auto")
@@ -890,25 +902,26 @@ def main(argv=None):
 
     from types import SimpleNamespace
     _ensure_optional_deps()
-    from tinyllava.data.dataset_3d import LazySupervised3DDataset
+    from tinyllava.data.dataset_ocr import LazySupervisedOCRDDataset
     from tinyllava.data.template import TemplateFactory
 
     model, tokenizer = _load_model_and_tokenizer(args.model_path, args.device)
     template = TemplateFactory(args.conv_version)()
     data_args = SimpleNamespace(
         image_folder=args.image_folder or str(Path(args.data_path).parent),
-        image_aspect_ratio="square",
+        image_aspect_ratio=args.image_aspect_ratio,
         image_processor=getattr(model.vision_tower, "_image_processor", None),
         is_multimodal=True,
         conv_version=args.conv_version,
-        point_feat_root=args.point_feat_root or str(Path(args.data_path).parent),
-        point_condition=("clean" if args.point_condition == "mix" else args.point_condition),
-        point_grid_size=args.point_grid_size,
-        point_feature_dim=args.point_feature_dim,
+        is_ocr=True,
+        ocr_feat_root=args.ocr_feat_root or str(Path(args.data_path).parent),
+        ocr_condition=args.ocr_condition,
+        ocr_embed_dim=args.ocr_embed_dim,
+        ocr_vis_stat_dim=args.ocr_vis_stat_dim,
     )
     if data_args.image_processor is None:
         raise SystemExit("vision tower exposes no image processor; pass a real checkpoint")
-    dataset = LazySupervised3DDataset(
+    dataset = LazySupervisedOCRDDataset(
         data_path=args.data_path, tokenizer=tokenizer, data_args=data_args
     )
     samples = _build_samples(model, dataset, args.max_samples, args.device)
@@ -932,8 +945,8 @@ def main(argv=None):
         top_p=args.top_p,
         device=args.device,
         template=template,
-        w_P_threshold=args.w_P_threshold,
-        sigma_threshold=args.sigma_threshold,
+        w_ocr_threshold=args.w_ocr_threshold,
+        uncertainty_threshold=args.uncertainty_threshold,
     )
 
     os.makedirs(args.output_dir, exist_ok=True)

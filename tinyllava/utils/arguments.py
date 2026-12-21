@@ -33,13 +33,19 @@ class ModelArguments:
     tokenizer_use_fast: bool = field(default=False)
     tokenizer_padding_side: str = field(default='right')
 
-    # --- OQPF / 3D connector ---------------------------------------------
-    point_hidden_size: int = field(
-        default=1152, metadata={"help": "Point feature width (Point-MAE: 1152)."})
-    oqpf_hidden_dim: int = field(default=256)
-    oqpf_latent_dim: int = field(default=128)
-    oqpf_grid_size: str = field(
-        default="24,24", metadata={"help": "Visual token grid 'H,W'."})
+    # --- OCR region-level context connector ------------------------------
+    ocr_embed_dim: int = field(
+        default=384, metadata={"help": "Frozen MiniLM OCR text embedding dimension."})
+    ocr_vis_stat_dim: int = field(
+        default=2,
+        metadata={"help": "Local visual clarity stat channels (height + Laplacian)."})
+    ocr_hidden_dim: int = field(default=256)
+    ocr_num_heads: int = field(default=4)
+    ocr_grid_size: str = field(
+        default="24,24", metadata={"help": "CLIP visual patch grid 'H,W'."})
+    ocr_prune_threshold: float = field(
+        default=0.3,
+        metadata={"help": "Drop OCR tokens with w_ocr below this at inference."})
 
 
 @dataclass
@@ -52,21 +58,21 @@ class DataArguments:
     image_aspect_ratio: str = 'square'
     conv_version: str = 'pretrain'
 
-    # --- Optional 3D / OQPF pipeline -------------------------------------
-    is_3d: bool = field(default=False,
-                        metadata={"help": "Use LazySupervised3DDataset + 3D collator."})
-    point_feat_root: Optional[str] = field(
+    # --- Optional OCR region-context pipeline ----------------------------
+    is_ocr: bool = field(default=False,
+                         metadata={"help": "Use LazySupervisedOCRDDataset + OCR collator."})
+    ocr_feat_root: Optional[str] = field(
         default=None,
-        metadata={"help": "Root directory for relative point_feat_path entries."})
-    point_condition: str = field(
+        metadata={"help": "Root directory for relative ocr_feat_path entries."})
+    ocr_condition: str = field(
         default="clean",
-        metadata={"help": "Which degradation condition to load (clean / sparse_50 / hole_cutout)."})
-    point_grid_size: str = field(
-        default="24,24",
-        metadata={"help": "Visual token grid 'H,W' (must match oqpf_grid_size)."})
-    point_feature_dim: int = field(
-        default=1152,
-        metadata={"help": "Point feature width (must match point_hidden_size)."})
+        metadata={"help": "OCR condition (clean / ocr_drop_50 / ocr_corrupt_50 / empty)."})
+    ocr_embed_dim: int = field(
+        default=384,
+        metadata={"help": "MiniLM OCR embedding width (must match ocr_embed_dim)."})
+    ocr_vis_stat_dim: int = field(
+        default=2,
+        metadata={"help": "Visual clarity stat width (must match ocr_vis_stat_dim)."})
 
 
 @dataclass

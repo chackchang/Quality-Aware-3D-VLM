@@ -120,13 +120,13 @@ def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
                                 data_args) -> Dict:
     """Make dataset and collator for supervised fine-tuning.
 
-    Dispatches to the 3D pipeline when ``data_args.is_3d`` is set; that module
+    Dispatches to the OCR pipeline when ``data_args.is_ocr`` is set; that module
     subclasses the classes below, so 2D behaviour is unchanged by default.
     """
-    if getattr(data_args, "is_3d", False):
-        from .dataset_3d import make_supervised_3d_data_module
+    if getattr(data_args, "is_ocr", False):
+        from .dataset_ocr import make_supervised_ocr_data_module
 
-        return make_supervised_3d_data_module(tokenizer=tokenizer, data_args=data_args)
+        return make_supervised_ocr_data_module(tokenizer=tokenizer, data_args=data_args)
 
     train_dataset = LazySupervisedDataset(tokenizer=tokenizer,
                                           data_path=data_args.data_path,

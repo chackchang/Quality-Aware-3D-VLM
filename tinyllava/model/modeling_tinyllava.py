@@ -3,6 +3,7 @@ from typing import List, Optional, Tuple, Union
 import ast
 
 import torch
+import torch.nn.functional as F
 import torch.utils.checkpoint
 from torch import nn
 
@@ -74,14 +75,16 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         ))
         self.post_init()
 
-        # Scene-level uncertainty summary, refreshed on every fused forward.
-        # ``w_P_mean`` is the mean point-fusion precision share and
-        # ``sigma_total_mean`` the mean posterior total variance (trace over the
-        # latent dims). Both are plain floats so callers (UG-GRPO prompting,
-        # evaluation, serving) can read them without touching tensors.
+        # Scene-level OCR quality summary, refreshed on every fused forward.
+        # ``w_ocr_mean`` / ``w_vis_mean`` are masked means over valid OCR boxes
+        # and ``uncertainty_mean = 1 - min(w_ocr_mean, w_vis_mean)``. All are
+        # plain floats so callers (UG-GRPO prompting, evaluation, serving) can
+        # read them without touching tensors.
         self.last_uncertainty_stats = {}
-        # Dynamic foreground-pruning bookkeeping (image tokens before/after).
+        # Dynamic OCR token-pruning bookkeeping (image tokens before/after).
         self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
+        # OCR quality auxiliary losses from the last forward pass.
+        self.last_ocr_losses = {}
 
 
     def get_input_embeddings(self):
@@ -128,27 +131,25 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         images: Optional[torch.FloatTensor] = None,
         image_sizes: Optional[List[List[int]]] = None,
         return_dict: Optional[bool] = None,
-        # --- optional 3D extension (OQPF quality-aware fusion) -------------
-        pt_tokens: Optional[torch.FloatTensor] = None,
-        patch_coords: Optional[torch.LongTensor] = None,
-        token_mask: Optional[torch.BoolTensor] = None,
-        token_has_point: Optional[torch.BoolTensor] = None,
-        s_P: Optional[torch.FloatTensor] = None,
-        prune_background_tokens: bool = False,
+        # --- optional OCR region-context extension -------------------------
+        ocr_embeds: Optional[torch.FloatTensor] = None,
+        ocr_boxes: Optional[torch.FloatTensor] = None,
+        ocr_conf: Optional[torch.FloatTensor] = None,
+        ocr_vis_stats: Optional[torch.FloatTensor] = None,
+        ocr_mask: Optional[torch.BoolTensor] = None,
+        ocr_quality_target: Optional[torch.FloatTensor] = None,
+        ocr_quality_mask: Optional[torch.BoolTensor] = None,
+        ocr_vis_target: Optional[torch.FloatTensor] = None,
+        prune_ocr_tokens: bool = False,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         use_cache = use_cache if use_cache is not None else self.config.use_cache
-        self.last_oqpf_losses = {}
+        self.last_ocr_losses = {}
         self.last_uncertainty_stats = {}
         self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
 
-        oqpf_active = (
-            pt_tokens is not None
-            and images is not None
-            and self._supports_3d()
-        )
-        if oqpf_active and hasattr(self.connector, "last_aux_out"):
-            # Drop aux tensors from a previous step so a missing point cloud
-            # can never silently reuse stale posteriors.
+        if hasattr(self.connector, "last_aux_out"):
+            # Drop aux tensors from a previous step so a missing OCR input can
+            # never silently reuse stale qualities.
             self.connector.last_aux_out = {}
 
         if inputs_embeds is None:
@@ -167,11 +168,12 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
                 labels,
                 images,
                 image_sizes,
-                pt_tokens=pt_tokens,
-                patch_coords=patch_coords,
-                token_mask=token_mask,
-                token_has_point=token_has_point,
-                prune_background_tokens=prune_background_tokens,
+                ocr_embeds=ocr_embeds,
+                ocr_boxes=ocr_boxes,
+                ocr_conf=ocr_conf,
+                ocr_vis_stats=ocr_vis_stats,
+                ocr_mask=ocr_mask,
+                prune_ocr_tokens=prune_ocr_tokens,
             )
 
         outputs = self.language_model.forward(
@@ -187,10 +189,16 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
             return_dict=return_dict
         )
 
-        # Quality-aware auxiliary objective. Only when the OQPF connector
-        # actually fused a point cloud and a badness target was supplied.
-        if oqpf_active and s_P is not None and self._is_oqpf_connector():
-            aux_loss = self._compute_oqpf_aux_loss(s_P)
+        # OCR quality auxiliary objective. Only when the OCR context connector
+        # actually produced quality predictions and a target was supplied.
+        if (
+            images is not None
+            and self._is_ocr_quality_connector()
+            and (ocr_quality_target is not None or ocr_vis_target is not None)
+        ):
+            aux_loss = self._compute_ocr_aux_loss(
+                ocr_quality_target, ocr_quality_mask, ocr_vis_target
+            )
             if aux_loss is not None:
                 if isinstance(outputs, tuple):
                     if len(outputs) > 0 and outputs[0] is not None:
@@ -199,18 +207,19 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
                     outputs.loss = outputs.loss + aux_loss
 
         return outputs
-    
+
     @torch.no_grad()
     def generate(
         self,
         inputs: Optional[torch.Tensor] = None,
         images: Optional[torch.Tensor] = None,
         image_sizes: Optional[torch.Tensor] = None,
-        pt_tokens: Optional[torch.Tensor] = None,
-        patch_coords: Optional[torch.Tensor] = None,
-        token_mask: Optional[torch.Tensor] = None,
-        token_has_point: Optional[torch.Tensor] = None,
-        prune_background_tokens: bool = False,
+        ocr_embeds: Optional[torch.Tensor] = None,
+        ocr_boxes: Optional[torch.Tensor] = None,
+        ocr_conf: Optional[torch.Tensor] = None,
+        ocr_vis_stats: Optional[torch.Tensor] = None,
+        ocr_mask: Optional[torch.Tensor] = None,
+        prune_ocr_tokens: bool = False,
         **kwargs,
     ) -> Union[GenerateOutput, torch.LongTensor]:
         position_ids = kwargs.pop("position_ids", None)
@@ -220,6 +229,8 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
 
         self.last_uncertainty_stats = {}
         self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
+        if hasattr(self.connector, "last_aux_out"):
+            self.connector.last_aux_out = {}
 
         if images is not None:
             (
@@ -237,11 +248,12 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
                 None,
                 images,
                 image_sizes=image_sizes,
-                pt_tokens=pt_tokens,
-                patch_coords=patch_coords,
-                token_mask=token_mask,
-                token_has_point=token_has_point,
-                prune_background_tokens=prune_background_tokens,
+                ocr_embeds=ocr_embeds,
+                ocr_boxes=ocr_boxes,
+                ocr_conf=ocr_conf,
+                ocr_vis_stats=ocr_vis_stats,
+                ocr_mask=ocr_mask,
+                prune_ocr_tokens=prune_ocr_tokens,
             )
         else:
             inputs_embeds = self.language_model.get_input_embeddings()(inputs)
@@ -252,14 +264,15 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
             inputs_embeds=inputs_embeds,
             **kwargs
         )
-        
+
     def encode_images(
         self,
         images,
-        pt_tokens=None,
-        patch_coords=None,
-        token_mask=None,
-        token_has_point=None,
+        ocr_embeds=None,
+        ocr_boxes=None,
+        ocr_conf=None,
+        ocr_vis_stats=None,
+        ocr_mask=None,
     ):
         kwargs = {}
         kwargs['vision_feature_layer'] = self.config.vision_feature_layer
@@ -267,26 +280,19 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         images = images.to(device=self.device, dtype=self.dtype)
         image_features = self.vision_tower(images, **kwargs)
 
-        if pt_tokens is not None and self._supports_3d():
-            if image_features.shape[:2] != pt_tokens.shape[:2]:
-                raise ValueError(
-                    "OQPF connector needs one point token per image token: "
-                    f"got image_features {tuple(image_features.shape[:2])} and "
-                    f"pt_tokens {tuple(pt_tokens.shape[:2])}"
-                )
-            pt_tokens = pt_tokens.to(device=image_features.device, dtype=image_features.dtype)
-            if patch_coords is not None:
-                patch_coords = patch_coords.to(device=image_features.device, dtype=torch.long)
-            if token_mask is not None:
-                token_mask = token_mask.to(device=image_features.device, dtype=torch.bool)
-            if token_has_point is not None:
-                token_has_point = token_has_point.to(device=image_features.device, dtype=torch.bool)
+        if self._supports_ocr():
+            def _move(t, dtype):
+                if t is None:
+                    return None
+                return t.to(device=image_features.device, dtype=dtype)
+
             image_features = self.connector(
                 image_features,
-                pt_tokens=pt_tokens,
-                patch_coords=patch_coords,
-                token_mask=token_mask,
-                token_has_point=token_has_point,
+                ocr_embeds=_move(ocr_embeds, image_features.dtype),
+                ocr_boxes=_move(ocr_boxes, image_features.dtype),
+                ocr_conf=_move(ocr_conf, image_features.dtype),
+                ocr_vis_stats=_move(ocr_vis_stats, image_features.dtype),
+                ocr_mask=_move(ocr_mask, torch.bool),
             )
         else:
             image_features = self.connector(image_features)
@@ -294,197 +300,134 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
         return image_features
 
     # ------------------------------------------------------------------
-    # Scene-level uncertainty summary (task 1)
+    # Scene-level OCR quality summary
     # ------------------------------------------------------------------
     def _update_uncertainty_stats(self):
-        """Cache ``w_P_mean`` and ``sigma_total_mean`` from the last fusion.
+        """Cache ``w_ocr_mean``, ``w_vis_mean`` and ``uncertainty_mean``.
 
-        ``w_P`` is the per-token precision share of the point modality,
-        ``T_P_eff / (T_I + T_P_eff)``, averaged over the latent axis; the scene
-        value is its mean over valid tokens. ``sigma_total`` is the posterior
-        total variance ``trace(1/(T_I + T_P_eff))`` per token, averaged over
-        valid tokens. Both are stored as floats in
-        :attr:`last_uncertainty_stats`.
+        Both weights are masked means over valid OCR boxes.  The scene
+        uncertainty is ``1 - min(w_ocr_mean, w_vis_mean)``.  With no valid OCR
+        boxes (``M=0`` / all-masked / pure 2D input) ``w_ocr_mean`` and
+        ``w_vis_mean`` are ``0.0`` and ``uncertainty_mean`` is ``1.0``.
         """
         self.last_uncertainty_stats = {}
-        if not self._is_oqpf_connector():
+        if not self._supports_ocr():
             return
         aux = getattr(self.connector, "last_aux_out", None) or {}
-        T_I = aux.get("T_I")
-        T_P = aux.get("T_P")
-        if T_I is None or T_P is None:
+        w_ocr = aux.get("w_ocr")
+        ocr_mask = aux.get("ocr_mask")
+        if w_ocr is None or ocr_mask is None:
             return
-        has_point = aux.get("has_point")
-        token_mask = aux.get("token_mask")
         with torch.no_grad():
-            T_I = T_I.detach().float()
-            T_P = T_P.detach().float()
-            if has_point is None:
-                ctx = torch.zeros_like(T_P)
+            valid = ocr_mask.detach().to(torch.bool)
+            w_ocr_f = w_ocr.detach().float()
+            w_vis = aux.get("w_vis")
+            if valid.any():
+                denom = valid.to(w_ocr_f.dtype).sum().clamp_min(1.0)
+                w_ocr_mean = float((w_ocr_f * valid.to(w_ocr_f.dtype)).sum() / denom)
+                if w_vis is not None:
+                    w_vis_f = w_vis.detach().float()
+                    w_vis_mean = float(
+                        (w_vis_f * valid.to(w_vis_f.dtype)).sum() / denom
+                    )
+                else:
+                    w_vis_mean = 0.0
             else:
-                ctx = has_point.detach().to(T_P.dtype).unsqueeze(-1)
-            t_p_eff = T_P * ctx
-            lam = (T_I + t_p_eff).clamp_min(1e-8)
-            w = t_p_eff / lam                       # [B, N, D]
-            sigma = 1.0 / lam                       # [B, N, D]
-            w_tok = w.mean(-1)                      # [B, N]
-            sigma_tok = sigma.sum(-1)               # [B, N] (trace of posterior)
-            if token_mask is not None:
-                m = token_mask.detach().to(w_tok.dtype)
-                denom = m.sum().clamp_min(1.0)
-                w_mean = (w_tok * m).sum() / denom
-                sigma_mean = (sigma_tok * m).sum() / denom
-            else:
-                w_mean = w_tok.mean()
-                sigma_mean = sigma_tok.mean()
+                w_ocr_mean = 0.0
+                w_vis_mean = 0.0
+            uncertainty_mean = 1.0 - min(w_ocr_mean, w_vis_mean)
         self.last_uncertainty_stats = {
-            "w_P_mean": float(w_mean),
-            "sigma_total_mean": float(sigma_mean),
+            "w_ocr_mean": w_ocr_mean,
+            "w_vis_mean": w_vis_mean,
+            "uncertainty_mean": float(uncertainty_mean),
         }
 
     # ------------------------------------------------------------------
-    # Dynamic multimodal token pruning (task 1)
+    # Dynamic OCR token pruning
     # ------------------------------------------------------------------
-    def _compute_prune_mask(self, token_mask=None, token_has_point=None):
-        """Build a per-image foreground mask from the connector grid.
+    def _build_ocr_keep_mask(self, valid_ocr_mask, w_ocr, prune):
+        """Per-sample OCR keep mask; all RGB tokens are always retained.
 
-        Foreground is the set of grid cells that actually own a 3D point
-        (``token_has_point``) intersected with the valid-token mask. This is the
-        signal that shrinks a real 24x24 scene from 576 to the ~120-300 occupied
-        cells. If the caller did not pass ``token_has_point`` we fall back to the
-        connector's 1-ring ``has_point`` context. Samples with no foreground at
-        all keep every token so a pure-2D sample can never collapse to an empty
-        sequence. Returns ``None`` when the connector exposes no token grid.
+        ``valid_ocr_mask`` is ``[B, M]`` bool.  When ``prune`` is False every
+        valid OCR box is kept (padding is always dropped).  When ``prune`` is
+        True OCR tokens with ``w_ocr < ocr_prune_threshold`` are dropped; all
+        OCR tokens may be pruned (leaving only the RGB visual tokens).
         """
-        aux = getattr(self.connector, "last_aux_out", None) or {}
-        fg = token_has_point
-        if fg is None:
-            fg = aux.get("has_point")
-        if fg is None:
-            return None
-        fg = fg.detach().to(torch.bool)
-        tm = token_mask
-        if tm is None:
-            tm = aux.get("token_mask")
-        if tm is not None:
-            tm = tm.detach().to(device=fg.device, dtype=torch.bool)
-            if tm.shape == fg.shape:
-                fg = fg & tm
-        keep_any = fg.any(dim=-1)
-        if not bool(keep_any.all()):
-            fg = fg.clone()
-            fg[~keep_any] = True
-        return fg
+        keep = valid_ocr_mask.to(torch.bool)
+        if prune and w_ocr is not None:
+            threshold = float(getattr(self.config, "ocr_prune_threshold", 0.3))
+            keep = keep & (w_ocr.detach().to(keep.device) >= threshold)
+        return keep
 
     # ------------------------------------------------------------------
-    # OQPF quality-aware auxiliary loss
+    # OCR quality auxiliary losses
     # ------------------------------------------------------------------
-    def _is_oqpf_connector(self):
+    def _is_ocr_quality_connector(self):
         try:
-            from .connector.oqpf_projector import OQPFQualityConnector
+            from .connector.ocr_projector import OCRContextConnector
         except Exception:
             return False
-        return isinstance(self.connector, OQPFQualityConnector)
+        return isinstance(self.connector, OCRContextConnector)
 
-    def _supports_3d(self):
-        """Whether the active connector consumes point tokens (OQPF, mlp_3d, ...)."""
-        return bool(getattr(self.connector, "accepts_3d", False))
-
-    @staticmethod
-    def _diag_kl(mu_1, var_1, mu_2, var_2):
-        """KL(N(mu_1, var_1) || N(mu_2, var_2)) summed over the latent axis."""
-        var_1 = var_1.clamp_min(1e-6)
-        var_2 = var_2.clamp_min(1e-6)
-        return 0.5 * (
-            var_1 / var_2
-            + (mu_1 - mu_2).pow(2) / var_2
-            + var_2.log()
-            - var_1.log()
-            - 1.0
-        ).sum(-1)
-
-    @classmethod
-    def _prior_kl(cls, mu, var):
-        """KL(N(mu, var) || N(0, I)) summed over the latent axis."""
-        var = var.clamp_min(1e-6)
-        return 0.5 * (var + mu.pow(2) - var.log() - 1.0).sum(-1)
+    def _supports_ocr(self):
+        """Whether the active connector consumes OCR region features."""
+        return bool(getattr(self.connector, "accepts_ocr", False))
 
     @staticmethod
     def _masked_mean(x, mask):
         m = mask.to(x.dtype)
         return (x * m).sum() / m.sum().clamp_min(1.0)
 
-    def _compute_oqpf_aux_loss(self, s_P):
-        """Auxiliary objective for the quality-aware gPoE connector.
+    def _compute_ocr_aux_loss(self, ocr_quality_target, ocr_quality_mask, ocr_vis_target):
+        """Auxiliary objective for the OCR context connector.
 
-        ``L = L_quality + 0.002 * L_align + 0.006 * L_kl``
-
-        * ``L_quality``: masked MSE between predicted badness ``s_hat`` and the
-          geometric badness target ``s_P`` on tokens with point context.
-        * ``L_align``: symmetric KL between the image and point posteriors.
-        * ``L_kl``: KL of both posteriors to the standard-normal prior.
-
-        Returns ``None`` (and leaves ``last_oqpf_losses`` empty) when no
-        usable posterior is available.
+        ``L = masked SmoothL1(w_ocr, s_ocr) + masked MSE(w_vis, s_vis)``.
+        Missing targets / empty valid masks are skipped without producing NaN.
         """
         aux = getattr(self.connector, "last_aux_out", None) or {}
-        s_hat = aux.get("s_hat")
-        mu_I = aux.get("mu_I")
-        Sigma_I = aux.get("Sigma_I")
-        mu_P = aux.get("mu_P")
-        varsigma_P = aux.get("varsigma_P")
-        if any(x is None for x in (s_hat, mu_I, Sigma_I, mu_P, varsigma_P)):
+        w_ocr = aux.get("w_ocr")
+        w_vis = aux.get("w_vis")
+        ocr_mask = aux.get("ocr_mask")
+        if w_ocr is None or ocr_mask is None:
             return None
-
-        dtype = torch.float32
-        device = s_hat.device
-        s_hat = s_hat.reshape(s_hat.shape[0], s_hat.shape[1], -1)[..., 0].to(dtype)
-        s_P = s_P.reshape(s_P.shape[0], s_P.shape[1], -1)[..., 0].to(device=device, dtype=dtype)
-        if s_hat.shape != s_P.shape:
-            raise ValueError(
-                "s_P must match the fused token grid: "
-                f"got s_P {tuple(s_P.shape)} vs s_hat {tuple(s_hat.shape)}"
-            )
-
-        token_mask = aux.get("token_mask")
-        if token_mask is None:
-            token_mask = torch.ones_like(s_hat, dtype=torch.bool)
-        else:
-            token_mask = token_mask.to(device=device, dtype=torch.bool)
-        has_point = aux.get("has_point")
-        if has_point is None:
-            has_point = torch.ones_like(token_mask)
-        else:
-            has_point = has_point.to(device=device, dtype=torch.bool)
-        valid = token_mask & has_point
+        valid = ocr_mask.to(device=w_ocr.device, dtype=torch.bool)
         if not bool(valid.any()):
             return None
 
-        mu_I = mu_I.to(dtype)
-        Sigma_I = Sigma_I.to(dtype)
-        mu_P = mu_P.to(dtype)
-        varsigma_P = varsigma_P.to(dtype)
+        device = w_ocr.device
+        total = None
+        losses = {}
 
-        l_quality = self._masked_mean((s_hat - s_P).pow(2), valid)
+        if ocr_quality_target is not None:
+            target = ocr_quality_target.to(device=device, dtype=torch.float32)
+            target = target.reshape(w_ocr.shape)
+            q_valid = valid
+            if ocr_quality_mask is not None:
+                q_valid = q_valid & ocr_quality_mask.to(device=device, dtype=torch.bool)
+            if bool(q_valid.any()):
+                q_loss = F.smooth_l1_loss(
+                    w_ocr.float()[q_valid], target[q_valid], reduction="mean"
+                )
+                losses["quality"] = float(q_loss.detach())
+                total = q_loss if total is None else total + q_loss
 
-        kl_ip = self._diag_kl(mu_I, Sigma_I, mu_P, varsigma_P)
-        kl_pi = self._diag_kl(mu_P, varsigma_P, mu_I, Sigma_I)
-        l_align = self._masked_mean(0.5 * (kl_ip + kl_pi), valid)
+        if ocr_vis_target is not None and w_vis is not None:
+            target_v = ocr_vis_target.to(device=device, dtype=torch.float32)
+            target_v = target_v.reshape(w_vis.shape)
+            v_loss = F.mse_loss(
+                w_vis.float()[valid], target_v[valid], reduction="mean"
+            )
+            losses["vis_quality"] = float(v_loss.detach())
+            total = v_loss if total is None else total + v_loss
 
-        l_kl = self._masked_mean(self._prior_kl(mu_I, Sigma_I), token_mask)
-        l_kl = l_kl + self._masked_mean(self._prior_kl(mu_P, varsigma_P), valid)
+        if total is None:
+            return None
+        losses["total"] = float(total.detach())
+        self.last_ocr_losses = losses
+        return total
 
-        aux_loss = l_quality + 0.002 * l_align + 0.006 * l_kl
-        self.last_oqpf_losses = {
-            "quality": float(l_quality.detach()),
-            "align": float(l_align.detach()),
-            "kl": float(l_kl.detach()),
-            "total": float(aux_loss.detach()),
-        }
-        return aux_loss
-    
-    
-    
+
+
     def prepare_inputs_for_generation(self, input_ids, past_key_values=None,
                                       inputs_embeds=None, **kwargs):
         images = kwargs.pop("images", None)
@@ -501,32 +444,67 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
     def prepare_inputs_labels_for_multimodal(
         self, input_ids, position_ids, attention_mask, past_key_values, labels,
         images, image_sizes=None,
-        pt_tokens=None, patch_coords=None, token_mask=None, token_has_point=None,
-        prune_background_tokens=False,
+        ocr_embeds=None, ocr_boxes=None, ocr_conf=None, ocr_vis_stats=None,
+        ocr_mask=None, prune_ocr_tokens=False,
     ):
         vision_tower = self.vision_tower
         if vision_tower is None or images is None or input_ids.shape[1] == 1:
             return input_ids, position_ids, attention_mask, past_key_values, None, labels
 
-
         image_features = self.encode_images(
             images,
-            pt_tokens=pt_tokens,
-            patch_coords=patch_coords,
-            token_mask=token_mask,
-            token_has_point=token_has_point,
+            ocr_embeds=ocr_embeds,
+            ocr_boxes=ocr_boxes,
+            ocr_conf=ocr_conf,
+            ocr_vis_stats=ocr_vis_stats,
+            ocr_mask=ocr_mask,
         )
 
-        # Dynamic foreground compression: only at inference, only when the
-        # connector exposes a token-level grid. Dropping image rows here keeps
-        # labels aligned automatically because the IGNORE block below is sized
-        # from the (possibly pruned) feature count.
-        prune_masks = None
-        if prune_background_tokens and not self.training and self._supports_3d():
-            prune_masks = self._compute_prune_mask(token_mask, token_has_point)
-            if prune_masks is not None and prune_masks.shape[1] != image_features.shape[1]:
-                prune_masks = None
+        # OCR token compaction / pruning.  The feature tensor is
+        # [B, N_vision + M_pad, D]: keep all N_vision RGB tokens for every
+        # sample and only the valid (and, when pruning at inference, reliable)
+        # OCR rows.  Labels are aligned automatically because the IGNORE block
+        # below is sized from the kept feature count.
         self.last_prune_stats = {"image_tokens_before": 0, "image_tokens_after": 0}
+        aux = getattr(self.connector, "last_aux_out", None) or {}
+        if self._supports_ocr():
+            valid_ocr_mask = aux.get("ocr_mask")
+            w_ocr = aux.get("w_ocr")
+            if valid_ocr_mask is None and ocr_mask is not None:
+                valid_ocr_mask = ocr_mask
+            if valid_ocr_mask is None:
+                m_infer = int(ocr_embeds.shape[1]) if ocr_embeds is not None else 0
+                valid_ocr_mask = torch.ones(
+                    (image_features.shape[0], m_infer),
+                    dtype=torch.bool,
+                    device=image_features.device,
+                )
+            valid_ocr_mask = valid_ocr_mask.to(
+                device=image_features.device, dtype=torch.bool
+            )
+        else:
+            # Non-OCR connector: ignore OCR inputs and keep RGB tokens only.
+            valid_ocr_mask = torch.zeros(
+                (image_features.shape[0], 0),
+                dtype=torch.bool,
+                device=image_features.device,
+            )
+            w_ocr = None
+        if valid_ocr_mask.shape[0] != image_features.shape[0]:
+            raise ValueError(
+                "OCR mask batch size mismatch: "
+                f"{tuple(valid_ocr_mask.shape)} vs image_features "
+                f"{tuple(image_features.shape[:2])}"
+            )
+        m_ocr = int(valid_ocr_mask.shape[1])
+        n_vision = int(image_features.shape[1]) - m_ocr
+        if n_vision < 0:
+            raise ValueError(
+                "connector output has fewer tokens than the OCR mask: "
+                f"{tuple(image_features.shape[:2])} vs M={m_ocr}"
+            )
+        prune_active = bool(prune_ocr_tokens and not self.training)
+        keep_ocr = self._build_ocr_keep_mask(valid_ocr_mask, w_ocr, prune_active)
 
         # TODO: image start / end is not implemented here to support pretraining.
         if getattr(self.config, 'tune_mm_mlp_adapter', False):
@@ -585,14 +563,20 @@ class TinyLlavaForConditionalGeneration(TinyLlavaPreTrainedModel):
                 cur_new_labels.append(cur_labels_noim[i])
                 if i < num_images:
                     cur_image_features = image_features[cur_image_idx]
-                    n_before = int(cur_image_features.shape[0])
-                    if prune_masks is not None:
-                        m = prune_masks[cur_image_idx]
-                        if m.shape[0] == n_before and bool(m.any()):
-                            cur_image_features = cur_image_features[m]
+                    n_valid_ocr = int(valid_ocr_mask[cur_image_idx].sum())
+                    n_kept_ocr = int(keep_ocr[cur_image_idx].sum())
+                    n_before = n_vision + n_valid_ocr
+                    n_after = n_vision + n_kept_ocr
+                    keep_idx = torch.nonzero(
+                        keep_ocr[cur_image_idx], as_tuple=False
+                    ).squeeze(-1)
+                    ocr_rows = cur_image_features[n_vision + keep_idx]
+                    cur_image_features = torch.cat(
+                        [cur_image_features[:n_vision], ocr_rows], dim=0
+                    )
                     cur_image_idx += 1
                     self.last_prune_stats["image_tokens_before"] += n_before
-                    self.last_prune_stats["image_tokens_after"] += int(cur_image_features.shape[0])
+                    self.last_prune_stats["image_tokens_after"] += n_after
                     cur_new_input_embeds.append(cur_image_features)
                     cur_new_labels.append(torch.full((cur_image_features.shape[0],), IGNORE_INDEX, device=cur_labels.device, dtype=cur_labels.dtype))
 

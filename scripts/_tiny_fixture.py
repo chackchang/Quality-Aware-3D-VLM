@@ -99,8 +99,9 @@ import tinyllava.model.llm.qwen2 as _qwen2_mod  # noqa: E402
 import tinyllava.model.modeling_tinyllava as _modeling  # noqa: E402
 
 HIDDEN_SIZE = 64
-POINT_GRID = (8, 8)
-POINT_DIM = 64
+VISION_GRID = (8, 8)
+OCR_EMBED_DIM = 384
+OCR_VIS_STAT_DIM = 2
 MAX_LEN = 640
 
 TEXT_CONFIG_KWARGS = dict(
@@ -177,7 +178,8 @@ class _CharTokenizer:
 
 class _DummyImageProcessor:
     crop_size = {"height": 32, "width": 32}
-    size = {"shortest_edge": 32, "height": 32, "width": 32}
+    size = {"height": 32, "width": 32}
+    do_center_crop = False
     image_mean = [0.5, 0.5, 0.5]
 
     def __call__(self, image, return_tensors="pt"):
@@ -214,11 +216,12 @@ def install(grid_tokens=64):
 
 
 def build_tiny_model(
-    connector_type="oqpf_gpoe",
-    grid_size=POINT_GRID,
-    point_dim=POINT_DIM,
-    oqpf_hidden=16,
-    oqpf_latent=8,
+    connector_type="ocr_context",
+    grid_size=VISION_GRID,
+    ocr_embed_dim=OCR_EMBED_DIM,
+    ocr_vis_stat_dim=OCR_VIS_STAT_DIM,
+    ocr_hidden=16,
+    ocr_num_heads=4,
     **config_extra,
 ):
     install(grid_tokens=grid_size[0] * grid_size[1])
@@ -228,11 +231,11 @@ def build_tiny_model(
         connector_type=connector_type,
         tokenizer_model_max_length=MAX_LEN,
         use_cache=False,
-        point_hidden_size=point_dim,
-        oqpf_hidden_dim=oqpf_hidden,
-        oqpf_latent_dim=oqpf_latent,
-        oqpf_grid_size=tuple(grid_size),
-        mlp3d_hidden_dim=oqpf_hidden,
+        ocr_embed_dim=ocr_embed_dim,
+        ocr_vis_stat_dim=ocr_vis_stat_dim,
+        ocr_hidden_dim=ocr_hidden,
+        ocr_num_heads=ocr_num_heads,
+        ocr_grid_size=tuple(grid_size),
         **config_extra,
     )
     return _modeling.TinyLlavaForConditionalGeneration(config)

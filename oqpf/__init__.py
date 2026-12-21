@@ -1,39 +1,30 @@
-"""OQPF (Observation-Quality-aware Point Fusion) core operators.
+"""OQPF core operators for the OCR region-level context adapter.
 
-Only the self-contained math modules are vendored into Quality-Aware-3D-VLM:
-``local_mix`` (sparse neighbourhood mixing), ``vae`` (shared/private VAE) and
-``quality`` (label-free local observation quality). The dataset, segmentation
-head, pretrained weights and the training-time fusion/loss blocks of the
-original research repository are intentionally not included.
+Exports the OCR context gating module and geometric/visual-quality helpers.
+The legacy 3D point-cloud / 24x24 grid gPoE operators were removed in the
+OCR refactor.
 """
 
-from .degradation_3d import (
-    LightweightPointNet,
-    apply_gaussian_noise,
-    apply_random_dropout,
-    apply_spatial_hole,
-    load_point_encoder,
-    project_points_to_grid,
+from .ocr_context import OCRContextGatedModule
+from .ocr_features import (
+    OCR_CONDITIONS,
+    SUPPORTED_ASPECT_RATIOS,
+    VIS_LAPLACIAN_REF,
+    boxes_to_canvas,
+    build_canvas_image,
+    image_geometry,
+    local_visual_stats,
+    patch_centers,
 )
-from .local_mix import SparseLocalMix
-from .quality import (
-    DEFAULT_QUALITY_WEIGHTS,
-    observation_quality_from_points,
-    organized_pc_patch_points,
-)
-from .vae import SharedPrivateVAE, SharedVAE
 
 __all__ = [
-    "SparseLocalMix",
-    "SharedVAE",
-    "SharedPrivateVAE",
-    "DEFAULT_QUALITY_WEIGHTS",
-    "organized_pc_patch_points",
-    "observation_quality_from_points",
-    "LightweightPointNet",
-    "project_points_to_grid",
-    "apply_random_dropout",
-    "apply_spatial_hole",
-    "apply_gaussian_noise",
-    "load_point_encoder",
+    "OCRContextGatedModule",
+    "OCR_CONDITIONS",
+    "SUPPORTED_ASPECT_RATIOS",
+    "VIS_LAPLACIAN_REF",
+    "boxes_to_canvas",
+    "build_canvas_image",
+    "image_geometry",
+    "local_visual_stats",
+    "patch_centers",
 ]
