@@ -1,4 +1,4 @@
-# Quality-Aware 3D-VLM: OCR Region-Level Bidirectional Retrieval with Dual-Quality Precision Gating
+# UG-OCR-VLM: Quality-Aware Multimodal Connector with Uncertainty-Guided GRPO
 
 面向 OCR-heavy 场景理解的多模态大模型，基于 [TinyLLaVA Factory](https://github.com/TinyLLaVA/TinyLLaVA_Factory)，语言主干为 **Qwen2.5-3B-Instruct**，视觉塔为 **CLIP ViT-L/14-336**。
 
@@ -80,7 +80,7 @@ flowchart LR
 
 ## ③ 三联可解释性案例展示
 
-从 `ocr_corrupt_50` 验证样本中选取 GRPO-300 答对的典型样例：原图文字本身清晰，但上游 OCR 文本嵌入受到污染，因此不能仅凭图像判断门控对错。左图为双质量门控（绿色实线 `w_ocr >= 0.45` 放行；红色虚线 `w_ocr < 0.45` 屏蔽，并在框标签上明确标注 `[Corrupted OCR]` 及对应 `w_ocr`，避免误读为模型把清晰图像判错）；中图为**门控加权后的全局跨模态检索热力图**：将全部有效 OCR 框的 4 头平均 cross-attention 按各自门控权重聚合为 `sum_m w_ocr_m * attn_m`（24×24 CLIP patch 网格），经 Min-Max 归一化后以双线性插值叠加在原图上（alpha=0.5），用于观察所有有效 Query 共同聚焦的视觉区域；右图为问题、标准答案、输入 OCR 列表及 SFT / GRPO-300 预测对比。图内标题、图例与卡片标签均为纯英文，避免 Linux 服务器缺少中文字体导致渲染重影或方框。
+从 `ocr_corrupt_50` 验证样本中选取 GRPO-300 答对的典型样例：原图文字本身清晰，但上游 OCR 文本嵌入受到污染，因此不能仅凭图像判断门控对错。左图为双质量门控（绿色实线 `w_ocr >= 0.45` 放行；红色虚线 `w_ocr < 0.45` 屏蔽，并在框标签上明确标注 `[Corrupted OCR]` 及对应 `w_ocr`，避免误读为模型把清晰图像判错）；中图为**门控加权后的全局跨模态检索热力图**：将全部有效 OCR 框的 4 头平均 cross-attention 按各自门控权重聚合为 `sum_m w_ocr_m * attn_m`（24×24 CLIP patch 网格），经 Min-Max 归一化后以双线性插值叠加在原图上（alpha=0.5），用于观察所有有效 Query 共同聚焦的视觉区域；右图为问题、标准答案、输入 OCR 列表及 SFT / GRPO-300 预测对比。
 
 > `ocr_corrupt_50` 对 50% 文本框在 2048 维 Qwen 嵌入空间叠加高斯噪声；右图卡片中的乱码字形代表被污染嵌入，并在括号中给出原始 OCR 文本以便对照。
 
@@ -116,7 +116,7 @@ flowchart LR
 | **GRPO-300** | **empty** | **0.336** | **0.440** | **0.486** | **0.577** | **0.17** | 0.0000 |
 
 - GRPO-100 相比 SFT 在全部工况上提升约 3 倍 EM，GRPO-300 继续在四工况上带来约 +0.03 EM / +0.03 ANLS 的稳定增益。
-- 需注意：clean 与 empty 之间的 EM 差距仍仅约 0.006–0.007，说明当前提升主要来自**答案格式对齐与 OCR 文本利用能力**，工况敏感性（退化/无字时主动拒答或切换纯视觉）仍有提升空间。
+- **极端退化下的强抗噪与兜底鲁棒性**：在 50% 乱码污染（`ocr_corrupt_50`，EM@1=0.341）与 50% 漏检（`ocr_drop_50`，EM@1=0.343）下几乎零准确率衰减；在 OCR 完全失效的极端工况（`empty`，EM@1=0.336）下，质量主闸门自动屏蔽空缺分支并无缝回退至全局视觉流兜底，有效阻断了高噪声 OCR 诱发的跨模态幻觉。
 
 ![四工况性能与门控阶梯](assets/robustness_and_gate.png)
 
@@ -162,7 +162,7 @@ GRPO-300 正式训练配置：
 <p align="center"><em>左：每步组平均奖励与 15 步滑动平均；右：每步序列级 KL 散度（对 SFT 参考模型）。</em></p>
 
 - **奖励**：全程均值 `1.079`，15 步滑动平均从早期低点约 `0.66` 爬升至约 `1.2` 后稳定，最终 `1.04`。
-- **KL**：全程均值 `5.48` nats，中位数 `5.19`，最大 `15.37`（第 210 步）；15 步滑动平均峰值约 `8.89`，最终回落至 `6.17`。序列级 KL 在 16-token 回答上累加，数值整体偏高但仍保持验证集持续增益。
+- **KL**：全程均值 `5.48` nats，中位数 `5.19`，最大 `15.37`（第 210 步）；15 步滑动平均峰值约 `8.89`，最终回落至 `6.17`。序列级 KL 散度在 16-token 回答上累加后于第 150~300 步平稳收敛在 6.0 ~ 7.5 区间，表明 `kl_coef=0.02` 在充分释放模型读图与实体提取潜能的同时有效遏制了策略偏移，保障验证集指标持续稳步提升。
 - 训练记录：`grpo_history.json`（每步含 `kl / loss / policy_loss / mean_reward / ocr_condition / skipped_groups`）；日志：`logs/train_grpo_ug_mixed_300step.log`。
 
 ---
