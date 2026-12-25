@@ -66,6 +66,67 @@ def exact_match(pred, refs):
     return int(any(p == _normalize(r) for r in refs))
 
 
+def substring_match(pred, refs):
+    """1 if the normalized prediction and any reference contain each other."""
+    p = _normalize(pred)
+    if not p:
+        return 0
+    return int(any(
+        p in r or r in p
+        for r in (_normalize(ref) for ref in refs)
+        if r
+    ))
+
+
+def _levenshtein(a, b):
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(
+                prev[j] + 1,
+                cur[j - 1] + 1,
+                prev[j - 1] + (0 if ca == cb else 1),
+            ))
+        prev = cur
+    return prev[-1]
+
+
+def anls_score(pred, refs, threshold=0.5):
+    """Standard VQA ANLS@threshold against the best-matching reference."""
+    p = _normalize(pred)
+    best = 0.0
+    for ref in refs:
+        r = _normalize(ref)
+        denom = max(len(p), len(r))
+        if denom == 0:
+            sim = 1.0
+        else:
+            sim = 1.0 - _levenshtein(p, r) / denom
+        if sim > best:
+            best = sim
+    return best if best >= threshold else 0.0
+
+
+def anls_raw(pred, refs):
+    """Un-thresholded mean normalized Levenshtein similarity (best ref)."""
+    p = _normalize(pred)
+    best = 0.0
+    for ref in refs:
+        r = _normalize(ref)
+        denom = max(len(p), len(r))
+        sim = 1.0 if denom == 0 else 1.0 - _levenshtein(p, r) / denom
+        if sim > best:
+            best = sim
+    return best
+
+
 def _ngrams(tokens, n):
     return [tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1)]
 
@@ -126,12 +187,28 @@ def _load_state_dict(model_path):
         from safetensors.torch import load_file
 
         return load_file(safe_path)
+    index_path = os.path.join(model_path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        from safetensors.torch import load_file
+
+        with open(index_path, "r", encoding="utf-8") as f:
+            weight_map = json.load(f)["weight_map"]
+        state = {}
+        for shard in sorted(set(weight_map.values())):
+            state.update(load_file(os.path.join(model_path, shard)))
+        return state
     raise FileNotFoundError(
-        f"no pytorch_model.bin or model.safetensors under {model_path}"
+        f"no pytorch_model.bin / model.safetensors / sharded safetensors "
+        f"under {model_path}"
     )
 
 
-def load_model_and_tokenizer(model_path, device="cpu"):
+def load_model_and_tokenizer(model_path, device="cpu", dtype="float32"):
+    torch_dtype = {
+        "float32": torch.float32,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+    }[dtype]
     config = TinyLlavaConfig.from_pretrained(model_path)
     model = TinyLlavaForConditionalGeneration(config)
     state = _load_state_dict(model_path)
@@ -141,7 +218,7 @@ def load_model_and_tokenizer(model_path, device="cpu"):
             f"[eval] load_state_dict: {len(missing)} missing, "
             f"{len(unexpected)} unexpected keys"
         )
-    model.to(device)
+    model.to(device=device, dtype=torch_dtype)
     model.eval()
     return model, model.tokenizer
 
@@ -162,7 +239,7 @@ def _build_data_args(args):
         is_ocr=True,
         ocr_feat_root=args.ocr_feat_root or str(Path(args.data_path).parent),
         ocr_condition="clean",
-        ocr_embed_dim=getattr(args, "ocr_embed_dim", 384),
+        ocr_embed_dim=getattr(args, "ocr_embed_dim", 2048),
         ocr_vis_stat_dim=getattr(args, "ocr_vis_stat_dim", 2),
     )
 
@@ -178,11 +255,14 @@ def _build_prompt(template, question):
     return answer_less.replace("<|im_end|>", "")
 
 
-def _ocr_kwargs(ocr_fields, device):
-    return {
-        key: ocr_fields[key].unsqueeze(0).to(device)
-        for key in OCR_MODEL_KEYS
-    }
+def _ocr_kwargs(ocr_fields, device, dtype=None):
+    out = {}
+    for key in OCR_MODEL_KEYS:
+        value = ocr_fields[key].unsqueeze(0).to(device)
+        if dtype is not None and value.is_floating_point():
+            value = value.to(dtype=dtype)
+        out[key] = value
+    return out
 
 
 def _w_ocr_mean(aux, ocr_mask=None):
@@ -204,8 +284,11 @@ def _scene_w_ocr_mean(model, image, ocr_fields, device):
     stats = getattr(model, "last_uncertainty_stats", {}) or {}
     if "w_ocr_mean" in stats:
         return float(stats["w_ocr_mean"])
+    dtype = next(model.parameters()).dtype
     with torch.no_grad():
-        model.encode_images(image.unsqueeze(0), **_ocr_kwargs(ocr_fields, device))
+        model.encode_images(
+            image.unsqueeze(0), **_ocr_kwargs(ocr_fields, device, dtype)
+        )
     stats = getattr(model, "last_uncertainty_stats", {}) or {}
     if "w_ocr_mean" in stats:
         return float(stats["w_ocr_mean"])
@@ -220,18 +303,19 @@ def _scene_w_ocr_mean(model, image, ocr_fields, device):
 def evaluate_condition(model, tokenizer, template, dataset, args):
     device = args.device
     model.eval()
+    model_dtype = next(model.parameters()).dtype
     preds, refs_all, w_ocrs = [], [], []
     prediction_dump = []
     n = min(len(dataset), args.max_samples)
     for i in range(n):
         sample = dataset.list_data_dict[i]
         ocr_fields = _load_ocr_fields(dataset, i)
-        ocr_kwargs = _ocr_kwargs(ocr_fields, device)
+        ocr_kwargs = _ocr_kwargs(ocr_fields, device, model_dtype)
 
         image = Image.open(
             os.path.join(dataset.data_args.image_folder, sample["image"])
         ).convert("RGB")
-        image = dataset.image_preprocess(image).to(device)
+        image = dataset.image_preprocess(image).to(device=device, dtype=model_dtype)
 
         prompt = _build_prompt(template, sample["question"] if "question" in sample
                                else sample["conversations"][0]["value"])
@@ -265,10 +349,16 @@ def evaluate_condition(model, tokenizer, template, dataset, args):
         )
 
     em = sum(exact_match(p, r) for p, r in zip(preds, refs_all))
+    sub = sum(substring_match(p, r) for p, r in zip(preds, refs_all))
+    anls = sum(anls_score(p, r) for p, r in zip(preds, refs_all))
+    anls_soft = sum(anls_raw(p, r) for p, r in zip(preds, refs_all))
     row = {
         "condition": args.ocr_condition,
         "n": len(preds),
         "em": em / max(1, len(preds)),
+        "substring": sub / max(1, len(preds)),
+        "anls": anls / max(1, len(preds)),
+        "anls_raw": anls_soft / max(1, len(preds)),
         "bleu4": corpus_bleu4(preds, refs_all),
         "w_ocr_mean": sum(w_ocrs) / max(1, len(w_ocrs)),
     }
@@ -277,19 +367,26 @@ def evaluate_condition(model, tokenizer, template, dataset, args):
 
 def render_markdown(rows):
     lines = [
-        "| Condition | N | EM@1 | BLEU-4 | w_ocr_mean |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| Condition | N | EM@1 | Substring | ANLS@0.5 | ANLS_raw | BLEU-4 | w_ocr_mean |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
         lines.append(
             f"| {r['condition']} | {r['n']} | {r['em']:.3f} | "
+            f"{r['substring']:.3f} | {r['anls']:.3f} | {r['anls_raw']:.3f} | "
             f"{r['bleu4']:.2f} | {r['w_ocr_mean']:.4f} |"
         )
     return "\n".join(lines)
 
 
 def run_eval(args):
-    model, tokenizer = load_model_and_tokenizer(args.model_path, args.device)
+    model, tokenizer = load_model_and_tokenizer(
+        args.model_path, args.device, getattr(args, "dtype", "float32")
+    )
+    if getattr(args, "ocr_embed_dim", None) is None:
+        args.ocr_embed_dim = int(getattr(model.config, "ocr_embed_dim", 2048))
+    if getattr(args, "ocr_vis_stat_dim", None) is None:
+        args.ocr_vis_stat_dim = int(getattr(model.config, "ocr_vis_stat_dim", 2))
     template = TemplateFactory(args.conv_version)()
     data_args = _build_data_args(args)
     data_args.image_processor = data_args.image_processor or getattr(
@@ -314,6 +411,8 @@ def run_eval(args):
         all_predictions[condition] = dump
         print(
             f"[eval] {condition:16s} N={row['n']:4d}  EM@1={row['em']:.3f}  "
+            f"Sub={row['substring']:.3f}  ANLS={row['anls']:.3f}  "
+            f"ANLS_raw={row['anls_raw']:.3f}  "
             f"BLEU-4={row['bleu4']:.2f}  w_ocr={row['w_ocr_mean']:.4f}"
         )
 
@@ -336,14 +435,19 @@ def parse_args(argv=None):
     p.add_argument("--data_path", required=True)
     p.add_argument("--image_folder", default=None)
     p.add_argument("--ocr_feat_root", default=None)
-    p.add_argument("--ocr_embed_dim", type=int, default=384)
-    p.add_argument("--ocr_vis_stat_dim", type=int, default=2)
+    p.add_argument("--ocr_embed_dim", type=int, default=None)
+    p.add_argument("--ocr_vis_stat_dim", type=int, default=None)
     p.add_argument("--image_aspect_ratio", default="square")
     p.add_argument("--conditions", nargs="+", default=list(CONDITIONS))
     p.add_argument("--conv_version", default="qwen2_instruct")
     p.add_argument("--max_samples", type=int, default=1000)
     p.add_argument("--max_new_tokens", type=int, default=32)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument(
+        "--dtype",
+        default="float32",
+        choices=("float32", "float16", "bfloat16"),
+    )
     p.add_argument("--output_md", default="eval_scanqa_robustness.md")
     p.add_argument("--dump_predictions", default=None)
     return p.parse_args(argv)

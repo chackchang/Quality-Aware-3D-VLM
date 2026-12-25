@@ -52,6 +52,7 @@ reward functions plus a LoRA policy-gradient update without any downloads.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -382,7 +383,9 @@ def grpo_policy_gradient_loss(
     advantages: torch.Tensor,
 ) -> torch.Tensor:
     """REINFORCE with group-relative advantages: ``-E[A * logp]``."""
-    adv = advantages.detach().to(sequence_logprobs.dtype)
+    adv = advantages.detach().to(
+        device=sequence_logprobs.device, dtype=sequence_logprobs.dtype
+    )
     return -(adv * sequence_logprobs).mean()
 
 
@@ -475,18 +478,23 @@ def compute_scene_uncertainty(model, sample: Dict) -> Dict[str, float]:
     return dict(getattr(model, "last_uncertainty_stats", {}) or {})
 
 
-def sequence_logprobs(
+def _disable_adapter_context(model):
+    """Return a context manager that temporarily disables LoRA adapters."""
+    lm = getattr(model, "language_model", model)
+    disable = getattr(lm, "disable_adapter", None)
+    if disable is None:
+        disable = getattr(model, "disable_adapter", None)
+    if disable is None:
+        return contextlib.nullcontext()
+    return disable()
+
+
+def _prepare_scoring_inputs(
     model,
     sample: Dict,
     full_input_ids: torch.Tensor,
     prompt_len: int,
-) -> torch.Tensor:
-    """Return the summed log-prob of the non-prompt tokens, per sequence.
-
-    The prompt (which contains ``IMAGE_TOKEN_INDEX``) is scored with the same
-    multimodal ``prepare_inputs_labels_for_multimodal`` path used at train time,
-    so OCR token processing and any pruning match inference.
-    """
+):
     batch = _sample_to_batch(sample)
     labels = full_input_ids.clone()
     labels[:, :prompt_len] = IGNORE_INDEX
@@ -506,11 +514,14 @@ def sequence_logprobs(
         )
     if inputs_embeds is None:
         raise RuntimeError("prepare_inputs_labels_for_multimodal returned no embeds")
+    return attn, inputs_embeds, new_labels
 
+
+def _seq_logp_from_embeds(model, inputs_embeds, attn, new_labels) -> torch.Tensor:
     outputs = model.language_model(
         inputs_embeds=inputs_embeds,
         attention_mask=attn,
-        labels=new_labels,
+        use_cache=False,
     )
     logits = outputs.logits.float()
     shift_logits = logits[:, :-1, :]
@@ -521,6 +532,68 @@ def sequence_logprobs(
     tok_logp = logp.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
     seq_logp = (tok_logp * mask).sum(dim=-1)
     return seq_logp
+
+
+def _sequence_logprobs_impl(
+    model,
+    sample: Dict,
+    full_input_ids: torch.Tensor,
+    prompt_len: int,
+    *,
+    compute_ref: bool = False,
+):
+    attn, inputs_embeds, new_labels = _prepare_scoring_inputs(
+        model, sample, full_input_ids, prompt_len
+    )
+    ref_logp = None
+    if compute_ref:
+        # Zero-extra-VRAM KL reference: reuse the same frozen embedding stack and
+        # temporarily disable the PEFT LoRA adapter to recover the original SFT
+        # policy without loading a second model. Run it *before* the policy
+        # forward so the no-grad reference buffers are freed before autograd
+        # retains the policy graph.
+        with torch.no_grad():
+            with _disable_adapter_context(model):
+                ref_logp = _seq_logp_from_embeds(
+                    model, inputs_embeds, attn, new_labels
+                ).detach()
+    policy_logp = _seq_logp_from_embeds(model, inputs_embeds, attn, new_labels)
+    if not compute_ref:
+        return policy_logp
+    return policy_logp, ref_logp
+
+
+def sequence_logprobs(
+    model,
+    sample: Dict,
+    full_input_ids: torch.Tensor,
+    prompt_len: int,
+) -> torch.Tensor:
+    """Return the summed log-prob of the non-prompt tokens, per sequence.
+
+    The prompt (which contains ``IMAGE_TOKEN_INDEX``) is scored with the same
+    multimodal ``prepare_inputs_labels_for_multimodal`` path used at train time,
+    so OCR token processing and any pruning match inference.
+    """
+    return _sequence_logprobs_impl(
+        model, sample, full_input_ids, prompt_len, compute_ref=False
+    )
+
+
+def sequence_logprobs_with_reference(
+    model,
+    sample: Dict,
+    full_input_ids: torch.Tensor,
+    prompt_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(policy_logp, ref_logp)`` for one generated sequence.
+
+    ``ref_logp`` is evaluated under ``torch.no_grad()`` with the LoRA adapter
+    temporarily disabled (zero additional model memory).
+    """
+    return _sequence_logprobs_impl(
+        model, sample, full_input_ids, prompt_len, compute_ref=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -540,27 +613,40 @@ def grpo_update_from_candidates(
     uncertainty_threshold: float = DEFAULT_UNCERTAINTY_THRESHOLD,
     max_grad_norm: float = 1.0,
     candidate_ids: Optional[Sequence[torch.Tensor]] = None,
+    kl_coef: float = 0.02,
+    reward_rows: Optional[Sequence[Dict[str, float]]] = None,
 ) -> Dict[str, float]:
     """One GRPO policy-gradient step over a fixed group of candidate answers.
 
     ``candidate_ids`` (optional) supplies the exact sampled token ids for each
     candidate so the log-probability is computed on the real sequence rather
     than a re-tokenized string.
+
+    ``kl_coef > 0`` adds a zero-extra-VRAM KL penalty against the base SFT
+    policy, obtained by temporarily disabling the LoRA adapter.
     """
     gold = sample["gold_answers"]
-    reward_rows = [
-        compute_rewards(
-            c, gold, w_ocr_mean, uncertainty_mean,
-            w_ocr_threshold=w_ocr_threshold,
-            uncertainty_threshold=uncertainty_threshold,
-        )
-        for c in candidates
-    ]
+    if reward_rows is None:
+        reward_rows = [
+            compute_rewards(
+                c, gold, w_ocr_mean, uncertainty_mean,
+                w_ocr_threshold=w_ocr_threshold,
+                uncertainty_threshold=uncertainty_threshold,
+            )
+            for c in candidates
+        ]
     rewards = [r["total"] for r in reward_rows]
     advantages = group_relative_advantages(rewards)
 
     prompt_len = int(input_ids.shape[1])
+    num_candidates = max(1, len(candidates))
+    use_kl = kl_coef is not None and float(kl_coef) > 0.0
     logprobs = []
+    ref_logprobs = []
+    optimizer.zero_grad(set_to_none=True)
+
+    # Backward one candidate at a time so only a single autograd graph (and its
+    # full-vocab log-softmax buffer) is alive at once instead of all G graphs.
     for idx, c in enumerate(candidates):
         if candidate_ids is not None:
             gen = candidate_ids[idx].to(input_ids.device).long().view(1, -1)
@@ -570,18 +656,40 @@ def grpo_update_from_candidates(
         if gen.shape[1] == 0:
             gen = torch.full((1, 1), 1, dtype=torch.long, device=input_ids.device)
         full = torch.cat([input_ids, gen], dim=1)
-        logprobs.append(sequence_logprobs(model, sample, full, prompt_len))
-    logprobs = torch.cat(logprobs, dim=0)  # [G]
+        if use_kl:
+            logp, ref_logp = _sequence_logprobs_impl(
+                model, sample, full, prompt_len, compute_ref=True
+            )
+            ref_logprobs.append(ref_logp)
+        else:
+            logp = _sequence_logprobs_impl(
+                model, sample, full, prompt_len, compute_ref=False
+            )
+        logprobs.append(logp.detach())
 
-    loss = grpo_policy_gradient_loss(logprobs, advantages)
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
+        adv_i = advantages[idx].detach().to(device=logp.device, dtype=logp.dtype)
+        term = -(adv_i / num_candidates) * logp
+        if use_kl:
+            ref_i = ref_logp.to(device=logp.device, dtype=logp.dtype)
+            term = term + (float(kl_coef) / num_candidates) * (logp - ref_i)
+        term.sum().backward()
+
+    logp_cat = torch.cat(logprobs, dim=0)  # [G]
+    policy_loss = grpo_policy_gradient_loss(logp_cat, advantages)
+    kl_mean = 0.0
+    if use_kl and ref_logprobs:
+        ref_cat = torch.cat(ref_logprobs, dim=0)  # [G]
+        kl_mean = float((logp_cat - ref_cat).mean())
+    total_loss = float(policy_loss) + (float(kl_coef) * kl_mean if use_kl else 0.0)
+
     if max_grad_norm is not None and max_grad_norm > 0:
         torch.nn.utils.clip_grad_norm_(trainable_parameters(model), max_grad_norm)
     optimizer.step()
 
     return {
-        "loss": float(loss.detach()),
+        "loss": total_loss,
+        "policy_loss": float(policy_loss),
+        "kl": kl_mean,
         "mean_reward": float(sum(rewards) / max(1, len(rewards))),
         "reward_std": float(torch.as_tensor(rewards).std(unbiased=False))
         if len(rewards) > 1 else 0.0,
@@ -681,13 +789,21 @@ def run_self_contained_grpo(
     candidates: Optional[Sequence[str]] = None,
     w_ocr_threshold: float = DEGRADED_WOCR_THRESHOLD,
     uncertainty_threshold: float = DEFAULT_UNCERTAINTY_THRESHOLD,
+    kl_coef: float = 0.02,
+    max_consecutive_skips: int = 10,
     log_fn: Callable[[str], None] = print,
 ) -> Dict[str, object]:
     """Run UG-GRPO for ``max_steps`` prompt groups.
 
     When ``candidates`` is given, those fixed candidate answers are scored
-    instead of sampling (deterministic, used by the smoke test). Returns a
-    summary dictionary with the per-step metrics.
+    instead of sampling (deterministic, used by the smoke test).
+
+    Dynamic sampling (DAPO-style): when a sampled group has zero reward
+    variance (``reward_std < 1e-6``, i.e. all generations equally good/bad),
+    the group yields zero advantage and is skipped in favour of the next
+    prompt.  At most ``max_consecutive_skips`` groups are skipped in a row
+    before the current group is accepted as a fallback to guard against
+    pathological data.
     """
     params = trainable_parameters(model)
     if not params:
@@ -696,35 +812,76 @@ def run_self_contained_grpo(
 
     steps = int(max_steps) if max_steps is not None else len(samples)
     history = []
+    skipped_total = 0
+    cursor = 0
     model.eval()
     for step in range(steps):
-        sample = samples[step % len(samples)]
-        stats = compute_scene_uncertainty(model, sample)
-        if "w_ocr_mean" not in stats:
-            raise RuntimeError(
-                "scene uncertainty unavailable: UG-GRPO needs the OCR context "
-                "connector (connector_type='ocr_context') to expose "
-                "w_ocr_mean/w_vis_mean/uncertainty_mean"
+        consecutive_skips = 0
+        step_skips = 0
+        reward_rows = None
+        while True:
+            sample = samples[cursor % len(samples)]
+            cursor += 1
+            stats = compute_scene_uncertainty(model, sample)
+            if "w_ocr_mean" not in stats:
+                raise RuntimeError(
+                    "scene uncertainty unavailable: UG-GRPO needs the OCR context "
+                    "connector (connector_type='ocr_context') to expose "
+                    "w_ocr_mean/w_vis_mean/uncertainty_mean"
+                )
+            w_ocr_mean = stats["w_ocr_mean"]
+            uncertainty_mean = stats.get(
+                "uncertainty_mean",
+                1.0 - min(w_ocr_mean, stats.get("w_vis_mean", 0.0)),
             )
-        w_ocr_mean = stats["w_ocr_mean"]
-        uncertainty_mean = stats.get(
-            "uncertainty_mean",
-            1.0 - min(w_ocr_mean, stats.get("w_vis_mean", 0.0)),
-        )
 
-        prompt = inject_uncertainty_prompt(sample["question"], w_ocr_mean)
-        input_ids = build_prompt_ids(model.tokenizer, template, prompt, device)
+            prompt = inject_uncertainty_prompt(sample["question"], w_ocr_mean)
+            input_ids = build_prompt_ids(model.tokenizer, template, prompt, device)
 
-        if candidates is not None:
-            used = list(candidates)
-            used_ids = None
-        else:
+            if candidates is not None:
+                used = list(candidates)
+                used_ids = None
+                reward_rows = None
+                break
             sampled = sample_candidates_with_ids(
                 model, sample, input_ids, num_generations,
                 max_new_tokens, temperature=temperature, top_p=top_p,
             )
             used = [r["text"] for r in sampled]
             used_ids = [r["ids"] for r in sampled]
+            reward_rows = [
+                compute_rewards(
+                    c, sample["gold_answers"], w_ocr_mean, uncertainty_mean,
+                    w_ocr_threshold=w_ocr_threshold,
+                    uncertainty_threshold=uncertainty_threshold,
+                )
+                for c in used
+            ]
+            rewards = [r["total"] for r in reward_rows]
+            reward_std = (
+                float(torch.as_tensor(rewards).std(unbiased=False))
+                if len(rewards) > 1 else 0.0
+            )
+            if reward_std >= 1e-6:
+                consecutive_skips = 0
+                break
+
+            consecutive_skips += 1
+            step_skips += 1
+            skipped_total += 1
+            if consecutive_skips > max_consecutive_skips:
+                log_fn(
+                    f"[ug-grpo] dynamic-sampling fallback: skipped "
+                    f"{consecutive_skips - 1} consecutive zero-advantage groups; "
+                    f"accepting current group with reward_std={reward_std:.2e}"
+                )
+                break
+            log_fn(
+                f"[ug-grpo] dynamic-sampling skip zero-advantage group "
+                f"(reward_std={reward_std:.2e}) sample={sample.get('id', '?')} "
+                f"cond={sample.get('ocr_condition', '-')} "
+                f"({consecutive_skips}/{max_consecutive_skips})"
+            )
 
         metrics = grpo_update_from_candidates(
             model, sample, input_ids, used, optimizer,
@@ -732,16 +889,27 @@ def run_self_contained_grpo(
             w_ocr_threshold=w_ocr_threshold,
             uncertainty_threshold=uncertainty_threshold,
             candidate_ids=used_ids,
+            kl_coef=kl_coef,
+            reward_rows=reward_rows,
         )
         metrics["step"] = step
         metrics["prompt"] = prompt
+        metrics["skipped_groups"] = step_skips
+        metrics["ocr_condition"] = sample.get("ocr_condition")
         history.append(metrics)
         log_fn(
             f"[ug-grpo] step {step + 1}/{steps} "
-            f"loss={metrics['loss']:+.4f} mean_reward={metrics['mean_reward']:+.3f} "
-            f"w_ocr={w_ocr_mean:.3f} uncertainty={uncertainty_mean:.3f}"
+            f"loss={metrics['loss']:+.4f} kl={metrics['kl']:+.4f} "
+            f"mean_reward={metrics['mean_reward']:+.3f} "
+            f"w_ocr={w_ocr_mean:.3f} uncertainty={uncertainty_mean:.3f} "
+            f"cond={sample.get('ocr_condition', '-')} "
+            f"skipped={step_skips}"
         )
-    return {"history": history, "steps": steps}
+    return {
+        "history": history,
+        "steps": steps,
+        "skipped_groups": skipped_total,
+    }
 
 
 def build_prompt_ids(tokenizer, template, prompt: str, device: str = "cpu") -> torch.Tensor:
@@ -806,9 +974,20 @@ def trl_reward_functions():
 # Real-checkpoint driver
 # ---------------------------------------------------------------------------
 
-def _load_model_and_tokenizer(model_path: str, device: str):
+def _load_model_and_tokenizer(model_path: str, device: str, dtype: str = "auto"):
     from tinyllava.model.configuration_tinyllava import TinyLlavaConfig
     from tinyllava.model.modeling_tinyllava import TinyLlavaForConditionalGeneration
+
+    if dtype == "auto":
+        torch_dtype = (
+            torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
+        )
+    else:
+        torch_dtype = {
+            "float32": torch.float32,
+            "float16": torch.float16,
+            "bfloat16": torch.bfloat16,
+        }[dtype]
 
     config = TinyLlavaConfig.from_pretrained(model_path)
     model = TinyLlavaForConditionalGeneration(config)
@@ -820,23 +999,57 @@ def _load_model_and_tokenizer(model_path: str, device: str):
     if missing or unexpected:
         print(f"[ug-grpo] load_state_dict: {len(missing)} missing, "
               f"{len(unexpected)} unexpected")
-    model.to(device)
+    model.to(device=device, dtype=torch_dtype)
     model.eval()
     return model, model.tokenizer
 
 
-def _build_samples(model, dataset, max_samples: int, device: str) -> List[Dict]:
+def _build_samples(
+    model,
+    dataset,
+    max_samples: int,
+    device: str,
+    ocr_condition: str = "clean",
+) -> List[Dict]:
+    from oqpf.ocr_features import OCR_CONDITIONS
+
+    mixed_conditions = list(OCR_CONDITIONS)
     samples = []
+    original_condition = getattr(dataset, "ocr_condition", "clean")
     for i in range(min(len(dataset), max_samples)):
         src = dataset.list_data_dict[i]
-        item = dataset[i]
+        if ocr_condition == "mixed":
+            cond = src.get("ocr_condition")
+            if cond not in OCR_CONDITIONS:
+                path_val = src.get("ocr_feat_path")
+                if isinstance(path_val, dict):
+                    # Balanced deterministic rotation across all four conditions.
+                    cond = mixed_conditions[i % len(mixed_conditions)]
+                elif isinstance(path_val, str):
+                    base = os.path.basename(path_val)
+                    cond = next(
+                        (c for c in mixed_conditions if base.endswith(f"_{c}.pt")),
+                        "clean",
+                    )
+                else:
+                    cond = "clean"
+            dataset.ocr_condition = cond
+        else:
+            cond = ocr_condition
+            dataset.ocr_condition = ocr_condition
+        try:
+            item = dataset[i]
+        finally:
+            dataset.ocr_condition = original_condition
         question = src["conversations"][0]["value"]
         gold = src.get("answers")
         if gold is None:
             gold = [src["conversations"][1]["value"]]
         sample = {
+            "id": src.get("id"),
             "question": question,
             "gold_answers": list(gold),
+            "ocr_condition": cond,
             "images": item["image"].unsqueeze(0).to(device),
         }
         for key in ("ocr_embeds", "ocr_boxes", "ocr_conf", "ocr_vis_stats", "ocr_mask"):
@@ -853,8 +1066,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--image_folder", default=None)
     p.add_argument("--ocr_feat_root", default=None)
     p.add_argument("--ocr_condition", default="ocr_drop_50",
-                   choices=["clean", "ocr_drop_50", "ocr_corrupt_50", "empty"])
-    p.add_argument("--ocr_embed_dim", type=int, default=384)
+                   choices=["clean", "ocr_drop_50", "ocr_corrupt_50", "empty", "mixed"],
+                   help="OCR degradation condition for training; 'mixed' uses the "
+                        "per-sample condition recorded in the data (or rotates "
+                        "across all four conditions for dict-path datasets).")
+    p.add_argument("--ocr_embed_dim", type=int, default=None)
     p.add_argument("--ocr_vis_stat_dim", type=int, default=2)
     p.add_argument("--image_aspect_ratio", default="square")
     p.add_argument("--conv_version", default="qwen2_instruct")
@@ -871,7 +1087,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--uncertainty_threshold", type=float,
                    default=DEFAULT_UNCERTAINTY_THRESHOLD)
     p.add_argument("--w_ocr_threshold", type=float, default=DEGRADED_WOCR_THRESHOLD)
+    p.add_argument(
+        "--kl_coef",
+        type=float,
+        default=0.02,
+        help="Coefficient of the zero-extra-VRAM KL penalty against the base SFT "
+             "policy (LoRA disabled via disable_adapter()).",
+    )
+    p.add_argument(
+        "--max_consecutive_skips",
+        type=int,
+        default=10,
+        help="Dynamic-sampling fallback: accept a zero-advantage group after "
+             "skipping this many consecutive groups.",
+    )
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument(
+        "--dtype",
+        default="auto",
+        choices=("auto", "float32", "float16", "bfloat16"),
+        help="Model dtype; auto uses bfloat16 on CUDA and float32 on CPU.",
+    )
     p.add_argument("--output_dir", default="checkpoints/uggrpo_out")
     p.add_argument("--backend", choices=["self", "trl", "auto"], default="auto")
     return p
@@ -905,8 +1141,15 @@ def main(argv=None):
     from tinyllava.data.dataset_ocr import LazySupervisedOCRDDataset
     from tinyllava.data.template import TemplateFactory
 
-    model, tokenizer = _load_model_and_tokenizer(args.model_path, args.device)
+    model, tokenizer = _load_model_and_tokenizer(
+        args.model_path, args.device, getattr(args, "dtype", "auto")
+    )
+    if getattr(args, "ocr_embed_dim", None) is None:
+        args.ocr_embed_dim = int(getattr(model.config, "ocr_embed_dim", 2048))
     template = TemplateFactory(args.conv_version)()
+    dataset_condition = (
+        "clean" if args.ocr_condition == "mixed" else args.ocr_condition
+    )
     data_args = SimpleNamespace(
         image_folder=args.image_folder or str(Path(args.data_path).parent),
         image_aspect_ratio=args.image_aspect_ratio,
@@ -915,8 +1158,8 @@ def main(argv=None):
         conv_version=args.conv_version,
         is_ocr=True,
         ocr_feat_root=args.ocr_feat_root or str(Path(args.data_path).parent),
-        ocr_condition=args.ocr_condition,
-        ocr_embed_dim=args.ocr_embed_dim,
+        ocr_condition=dataset_condition,
+        ocr_embed_dim=int(args.ocr_embed_dim),
         ocr_vis_stat_dim=args.ocr_vis_stat_dim,
     )
     if data_args.image_processor is None:
@@ -924,7 +1167,12 @@ def main(argv=None):
     dataset = LazySupervisedOCRDDataset(
         data_path=args.data_path, tokenizer=tokenizer, data_args=data_args
     )
-    samples = _build_samples(model, dataset, args.max_samples, args.device)
+    samples = _build_samples(
+        model, dataset, args.max_samples, args.device,
+        ocr_condition=args.ocr_condition,
+    )
+    cond_counts = Counter(s.get("ocr_condition") for s in samples)
+    print(f"[ug-grpo] loaded {len(samples)} samples; conditions={dict(cond_counts)}")
 
     attach_lora(
         model, r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout
@@ -947,17 +1195,28 @@ def main(argv=None):
         template=template,
         w_ocr_threshold=args.w_ocr_threshold,
         uncertainty_threshold=args.uncertainty_threshold,
+        kl_coef=args.kl_coef,
+        max_consecutive_skips=args.max_consecutive_skips,
     )
 
     os.makedirs(args.output_dir, exist_ok=True)
+    connector_state = {
+        k: v.detach().cpu() for k, v in model.connector.state_dict().items()
+    }
     try:
-        model.language_model.save_pretrained(os.path.join(args.output_dir, "lora_adapter"))
+        # Save at the output root (adapter_config.json + adapter_model.safetensors)
+        # so scripts/merge_lora_checkpoint.py can consume it directly when
+        # --base_checkpoint is the SFT baseline; keep lora_adapter/ too.
+        model.language_model.save_pretrained(args.output_dir)
+        model.language_model.save_pretrained(
+            os.path.join(args.output_dir, "lora_adapter")
+        )
     except Exception as exc:  # pragma: no cover
         print(f"[ug-grpo] could not save LoRA adapter: {exc}")
-    torch.save(
-        {k: v.detach().cpu() for k, v in model.connector.state_dict().items()},
-        os.path.join(args.output_dir, "connector_state.pt"),
-    )
+    connector_dir = os.path.join(args.output_dir, "connector")
+    os.makedirs(connector_dir, exist_ok=True)
+    torch.save(connector_state, os.path.join(connector_dir, "pytorch_model.bin"))
+    torch.save(connector_state, os.path.join(args.output_dir, "connector_state.pt"))
     with open(os.path.join(args.output_dir, "grpo_history.json"), "w", encoding="utf-8") as f:
         json.dump(summary["history"], f, indent=2, ensure_ascii=False)
     print(f"[ug-grpo] wrote outputs to {args.output_dir}")

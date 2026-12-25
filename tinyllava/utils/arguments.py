@@ -35,7 +35,12 @@ class ModelArguments:
 
     # --- OCR region-level context connector ------------------------------
     ocr_embed_dim: int = field(
-        default=384, metadata={"help": "Frozen MiniLM OCR text embedding dimension."})
+        default=2048,
+        metadata={
+            "help": "Dimension of OCR text embeddings in the LLM hidden space "
+            "(mean-pooled frozen Qwen embed_tokens)."
+        },
+    )
     ocr_vis_stat_dim: int = field(
         default=2,
         metadata={"help": "Local visual clarity stat channels (height + Laplacian)."})
@@ -46,6 +51,24 @@ class ModelArguments:
     ocr_prune_threshold: float = field(
         default=0.3,
         metadata={"help": "Drop OCR tokens with w_ocr below this at inference."})
+    ocr_cross_use_rgb_llm: bool = field(
+        default=False,
+        metadata={
+            "help": "Use the LLM-aligned rgb_llm visual stream (instead of raw "
+            "CLIP rgb_tokens) as keys/values in OCR cross-attention."
+        },
+    )
+    pretrained_rgb_connector_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Path to a pretrained MLP2x-GELU connector pytorch_model.bin "
+            "whose two linear layers initialize the RGB branch (rgb_llm_proj)."
+        },
+    )
+    freeze_rgb_llm_proj: bool = field(
+        default=False,
+        metadata={"help": "Keep rgb_llm_proj frozen during connector/LoRA training."},
+    )
 
 
 @dataclass
@@ -67,12 +90,8 @@ class DataArguments:
     ocr_condition: str = field(
         default="clean",
         metadata={"help": "OCR condition (clean / ocr_drop_50 / ocr_corrupt_50 / empty)."})
-    ocr_embed_dim: int = field(
-        default=384,
-        metadata={"help": "MiniLM OCR embedding width (must match ocr_embed_dim)."})
-    ocr_vis_stat_dim: int = field(
-        default=2,
-        metadata={"help": "Visual clarity stat width (must match ocr_vis_stat_dim)."})
+    # ``ocr_embed_dim`` / ``ocr_vis_stat_dim`` are defined on ModelArguments
+    # (single CLI flag); train.py copies them onto DataArguments after parsing.
 
 
 @dataclass

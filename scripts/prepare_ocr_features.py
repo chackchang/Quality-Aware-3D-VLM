@@ -65,6 +65,8 @@ from oqpf.ocr_features import (  # noqa: E402
 )
 
 CONDITIONS = OCR_CONDITIONS
+_SENTENCE_MODEL_CACHE: Dict[str, object] = {}
+_EMBED_CACHE: Dict[str, torch.Tensor] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -123,10 +125,25 @@ def _encode_embeddings(
             "frozen MiniLM encoder (pip install sentence-transformers), or pass "
             "--dummy_mode for the offline fixture"
         ) from exc
-    model = SentenceTransformer(model_name)
-    emb = model.encode(
-        list(texts), normalize_embeddings=True, convert_to_tensor=True
-    ).detach().cpu().float()
+    model = _SENTENCE_MODEL_CACHE.get(model_name)
+    if model is None:
+        model = SentenceTransformer(model_name)
+        _SENTENCE_MODEL_CACHE[model_name] = model
+
+    missing: List[str] = []
+    seen = set()
+    for text in texts:
+        if text not in _EMBED_CACHE and text not in seen:
+            missing.append(text)
+            seen.add(text)
+    if missing:
+        new_emb = model.encode(
+            missing, normalize_embeddings=True, convert_to_tensor=True,
+            show_progress_bar=False,
+        ).detach().cpu().float()
+        for text, vec in zip(missing, new_emb):
+            _EMBED_CACHE[text] = vec
+    emb = torch.stack([_EMBED_CACHE[t] for t in texts], dim=0)
     if emb.shape[1] != embed_dim:
         raise ValueError(
             f"OCR embedding model produced dim {emb.shape[1]} but "

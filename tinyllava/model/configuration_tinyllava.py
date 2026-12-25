@@ -47,12 +47,13 @@ class TinyLlavaConfig(PretrainedConfig):
         tune_type_connector = 'frozen',
         tune_type_vision_tower = 'frozen',
         tune_vision_tower_from_layer = -1,
-        ocr_embed_dim = 384,
+        ocr_embed_dim = 2048,
         ocr_vis_stat_dim = 2,
         ocr_hidden_dim = 256,
         ocr_num_heads = 4,
         ocr_grid_size = "24,24",
         ocr_prune_threshold = 0.3,
+        ocr_cross_use_rgb_llm = False,
 
         **kwargs
 
@@ -72,6 +73,7 @@ class TinyLlavaConfig(PretrainedConfig):
         self.ocr_num_heads = int(ocr_num_heads)
         self.ocr_grid_size = _parse_grid(ocr_grid_size)
         self.ocr_prune_threshold = float(ocr_prune_threshold)
+        self.ocr_cross_use_rgb_llm = bool(ocr_cross_use_rgb_llm)
 
         self.ignore_index = IGNORE_INDEX
         self.image_token_index = IMAGE_TOKEN_INDEX
@@ -112,12 +114,15 @@ class TinyLlavaConfig(PretrainedConfig):
         self.tokenizer_padding_side = getattr(config, 'tokenizer_padding_side', 'right')
 
         # OCR region-context connector settings (defaults match Qwen2.5-3B).
-        self.ocr_embed_dim = int(getattr(config, 'ocr_embed_dim', 384))
+        self.ocr_embed_dim = int(getattr(config, 'ocr_embed_dim', 2048))
         self.ocr_vis_stat_dim = int(getattr(config, 'ocr_vis_stat_dim', 2))
         self.ocr_hidden_dim = int(getattr(config, 'ocr_hidden_dim', 256))
         self.ocr_num_heads = int(getattr(config, 'ocr_num_heads', 4))
         self.ocr_grid_size = _parse_grid(getattr(config, 'ocr_grid_size', (24, 24)))
         self.ocr_prune_threshold = float(getattr(config, 'ocr_prune_threshold', 0.3))
+        self.ocr_cross_use_rgb_llm = bool(
+            getattr(config, 'ocr_cross_use_rgb_llm', False)
+        )
 
         self._load_text_config()
         self._load_vision_config()

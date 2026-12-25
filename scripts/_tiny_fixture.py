@@ -100,7 +100,8 @@ import tinyllava.model.modeling_tinyllava as _modeling  # noqa: E402
 
 HIDDEN_SIZE = 64
 VISION_GRID = (8, 8)
-OCR_EMBED_DIM = 384
+# OCR text vectors live in the native LLM embedding space (Qwen embed_tokens).
+OCR_EMBED_DIM = HIDDEN_SIZE
 OCR_VIS_STAT_DIM = 2
 MAX_LEN = 640
 

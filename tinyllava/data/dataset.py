@@ -26,7 +26,8 @@ class LazySupervisedDataset(Dataset):
                  tokenizer: transformers.PreTrainedTokenizer,
                  data_args: DataArguments):
         super(LazySupervisedDataset, self).__init__()
-        list_data_dict = json.load(open(data_path, "r"))
+        with open(data_path, "r", encoding="utf-8") as f:
+            list_data_dict = json.load(f)
 
         self.tokenizer = tokenizer
         self.list_data_dict = list_data_dict

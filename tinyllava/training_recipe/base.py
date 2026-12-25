@@ -1,8 +1,50 @@
+import json
 import os
 import torch
 
 from ..utils import *
 from ..model import *
+
+
+def _is_merged_checkpoint(path):
+    """True when ``path`` is a single-model merged checkpoint directory."""
+    if not any(
+        os.path.isdir(os.path.join(path, name))
+        for name in ("language_model", "vision_tower", "connector")
+    ):
+        return any(
+            os.path.isfile(os.path.join(path, name))
+            for name in (
+                "pytorch_model.bin",
+                "model.safetensors",
+                "model.safetensors.index.json",
+            )
+        )
+    return False
+
+
+def _load_merged_state_dict(path):
+    bin_path = os.path.join(path, "pytorch_model.bin")
+    if os.path.isfile(bin_path):
+        try:
+            return torch.load(bin_path, map_location="cpu", weights_only=True)
+        except TypeError:
+            return torch.load(bin_path, map_location="cpu")
+    safe_path = os.path.join(path, "model.safetensors")
+    if os.path.isfile(safe_path):
+        from safetensors.torch import load_file
+        return load_file(safe_path)
+    index_path = os.path.join(path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        from safetensors.torch import load_file
+        with open(index_path, "r", encoding="utf-8") as f:
+            weight_map = json.load(f)["weight_map"]
+        state = {}
+        for shard in sorted(set(weight_map.values())):
+            state.update(load_file(os.path.join(path, shard)))
+        return state
+    raise FileNotFoundError(f"no merged checkpoint weights under {path}")
+
 
 class BaseTrainingRecipe:
 
@@ -24,9 +66,13 @@ class BaseTrainingRecipe:
         llm_dtype = (torch.float16 if self.training_arguments.fp16 else (torch.bfloat16 if self.training_arguments.bf16 else torch.float32))
         model_args['llm'].update(dict(torch_dtype=llm_dtype))
         if self.training_arguments.pretrained_model_path is not None:
-            model_args['llm'].update(dict(pretrained_llm_path=os.path.join(self.training_arguments.pretrained_model_path, 'language_model')))
-            model_args['vision_tower'].update(dict(pretrained_vision_tower_path=os.path.join(self.training_arguments.pretrained_model_path, 'vision_tower')))
-            model_args['connector'].update(dict(pretrained_connector_path=os.path.join(self.training_arguments.pretrained_model_path, 'connector')))
+            pretrained_path = self.training_arguments.pretrained_model_path
+            if _is_merged_checkpoint(pretrained_path):
+                model_args['merged_pretrained_path'] = pretrained_path
+            else:
+                model_args['llm'].update(dict(pretrained_llm_path=os.path.join(pretrained_path, 'language_model')))
+                model_args['vision_tower'].update(dict(pretrained_vision_tower_path=os.path.join(pretrained_path, 'vision_tower')))
+                model_args['connector'].update(dict(pretrained_connector_path=os.path.join(pretrained_path, 'connector')))
         return model_args
             
     def tune_type_setting(self, model):
@@ -77,13 +123,20 @@ class BaseTrainingRecipe:
         
     def _connector_tune_type_setting(self, model):
         tune_type = self.training_arguments.tune_type_connector.lower()
-        assert tune_type in ('frozen', 'full', 'lora', 'qlora'), f'tune_type {tune_type} not supported in this training recipe!'   
+        assert tune_type in ('frozen', 'full', 'lora', 'qlora'), f'tune_type {tune_type} not supported in this training recipe!'
         if tune_type == 'full':
             for p in model.connector.parameters():
                 p.requires_grad = True
         elif tune_type == 'frozen':
             for p in model.connector.parameters():
                 p.requires_grad = False
+        if getattr(self.training_arguments, 'freeze_rgb_llm_proj', False):
+            frozen = 0
+            for name, p in model.connector.named_parameters():
+                if 'rgb_llm_proj' in name:
+                    p.requires_grad = False
+                    frozen += p.numel()
+            log(f'Frozen rgb_llm_proj parameters: {frozen}')
         return model
     
     
@@ -135,6 +188,15 @@ class BaseTrainingRecipe:
     
 
     def load(self, model, model_args={}):
+        merged_path = model_args.get('merged_pretrained_path')
+        if merged_path is not None:
+            state = _load_merged_state_dict(merged_path)
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            print(
+                f'Loading merged checkpoint from {merged_path} '
+                f'({len(missing)} missing, {len(unexpected)} unexpected keys)...'
+            )
+            return model
         if not ('lora' in self.training_arguments.pretrained_model_path and os.path.exists(os.path.join(self.training_arguments.pretrained_model_path, 'adapter_config.json'))): # loading model for non-lora/non-qlora pretraining
             model.load_llm(**model_args['llm'])
             model.load_vision_tower(**model_args['vision_tower'])

@@ -625,7 +625,7 @@ def parse_args(argv=None):
     p.add_argument("--data_path", required=True)
     p.add_argument("--image_folder", default=None)
     p.add_argument("--ocr_feat_root", default=None)
-    p.add_argument("--ocr_embed_dim", type=int, default=384)
+    p.add_argument("--ocr_embed_dim", type=int, default=2048)
     p.add_argument("--ocr_vis_stat_dim", type=int, default=2)
     p.add_argument("--image_aspect_ratio", default="square")
     p.add_argument("--conv_version", default="qwen2_instruct")

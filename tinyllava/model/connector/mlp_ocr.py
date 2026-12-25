@@ -28,7 +28,7 @@ class MLPORCConnector(Connector):
     def __init__(self, config):
         super().__init__(config)
         vision_dim = getattr(config, "vision_hidden_size", 768) or 768
-        ocr_dim = getattr(config, "ocr_embed_dim", 384)
+        ocr_dim = getattr(config, "ocr_embed_dim", 2048)
         vis_stat_dim = getattr(config, "ocr_vis_stat_dim", 2)
         llm_dim = getattr(config, "hidden_size", 2048)
         ocr_in = ocr_dim + 4 + 1 + vis_stat_dim

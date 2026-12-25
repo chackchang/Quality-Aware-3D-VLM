@@ -30,7 +30,7 @@ class OCRContextConnector(Connector):
     def __init__(self, config):
         super().__init__(config)
         vision_dim = getattr(config, "vision_hidden_size", 768) or 768
-        ocr_dim = getattr(config, "ocr_embed_dim", 384)
+        ocr_dim = getattr(config, "ocr_embed_dim", 2048)
         vis_stat_dim = getattr(config, "ocr_vis_stat_dim", 2)
         hidden_dim = getattr(config, "ocr_hidden_dim", 256)
         llm_dim = getattr(config, "hidden_size", 2048)
@@ -39,10 +39,14 @@ class OCRContextConnector(Connector):
         if isinstance(grid, str):
             grid = tuple(int(p) for p in grid.lower().replace("x", ",").split(","))
         grid = (int(grid[0]), int(grid[1]))
+        cross_use_rgb_llm = bool(
+            getattr(config, "ocr_cross_use_rgb_llm", False)
+        )
         self.vision_dim = vision_dim
         self.ocr_dim = ocr_dim
         self.vis_stat_dim = vis_stat_dim
         self.grid_size = grid
+        self.cross_use_rgb_llm = cross_use_rgb_llm
 
         # The base Connector.load_model expects a `_connector` module.
         self._connector = OCRContextGatedModule(
@@ -53,6 +57,7 @@ class OCRContextConnector(Connector):
             llm_dim=llm_dim,
             num_heads=num_heads,
             grid_size=grid,
+            cross_use_rgb_llm=cross_use_rgb_llm,
         )
         self.last_aux_out = {}
 

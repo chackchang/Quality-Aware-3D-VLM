@@ -7,9 +7,14 @@ import torch.distributed as dist
 
 root_logger = None
 
+def _rank():
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
+    return 0
+
+
 def print_rank0(*args):
-    local_rank = dist.get_rank()
-    if local_rank == 0:
+    if _rank() == 0:
         print(*args)
 
 def logger_setting(save_dir=None):
@@ -39,8 +44,7 @@ def logger_setting(save_dir=None):
         
 def log(*args):
     global root_logger
-    local_rank = dist.get_rank()
-    if local_rank == 0:
+    if _rank() == 0:
         root_logger.info(*args)
 
 

@@ -345,11 +345,100 @@ def test_grpo_and_pruning_replacement():
     print("[4/4] UG-GRPO replacement + OCR pruning ...... PASS")
 
 
+def test_qwen_native_zero_init_residual():
+    torch.manual_seed(3)
+    # Real-width projection check: 2048-d Qwen OCR embedding + box(4) + conf(1).
+    full = OCRContextGatedModule(
+        vision_dim=64, ocr_dim=2048, vis_stat_dim=2, hidden_dim=16,
+        llm_dim=2048, num_heads=4, grid_size=(4, 4), dropout=0.0,
+    )
+    assert full.ocr_token_proj[0].in_features == 2053
+    assert full.ocr_quality_head[0].in_features == 2053
+    assert torch.count_nonzero(full.zero_init_proj[-1].weight) == 0
+    assert torch.count_nonzero(full.zero_init_proj[-1].bias) == 0
+
+    # Small module forward: at initialization the residual branch is exactly
+    # zero, so z == ocr_embeds before the master gate.
+    mod = OCRContextGatedModule(
+        vision_dim=64, ocr_dim=32, vis_stat_dim=2, hidden_dim=16,
+        llm_dim=32, num_heads=4, grid_size=(4, 4), dropout=0.0,
+    ).eval()
+    assert mod.ocr_token_proj[0].in_features == 37
+    b, m, n = 2, 3, 16
+    g = torch.Generator().manual_seed(4)
+    rgb = torch.randn(b, n, 64, generator=g)
+    embeds = torch.randn(b, m, 32, generator=g)
+    boxes = torch.tensor([
+        [[0.1, 0.1, 0.4, 0.4], [0.5, 0.2, 0.9, 0.5], [0.2, 0.6, 0.6, 0.9]],
+        [[0.2, 0.2, 0.7, 0.5], [0.0, 0.0, 0.3, 0.3], [0.4, 0.4, 0.8, 0.8]],
+    ])
+    conf = torch.rand(b, m, 1, generator=g)
+    stats = torch.rand(b, m, 2, generator=g)
+    mask = torch.ones(b, m, dtype=torch.bool)
+    h = torch.randn(b, m, 16)
+    assert torch.count_nonzero(mod.zero_init_proj(h)) == 0
+
+    # Force the master gate to ~1 for clear boxes: with zero residual, the
+    # output OCR tokens must be the untouched Qwen OCR embeddings.
+    with torch.no_grad():
+        mod.ocr_quality_head[-1].weight.zero_()
+        mod.ocr_quality_head[-1].bias.fill_(20.0)
+        out = mod(rgb, embeds, boxes, conf, stats, mask)
+        ocr_part = out[:, n:, :]
+        rel_err = (ocr_part - embeds).abs().max() / embeds.abs().max().clamp_min(1e-6)
+        assert float(rel_err) < 2e-4, float(rel_err)
+
+    # Mismatched native space must be rejected instead of silently failing.
+    try:
+        OCRContextGatedModule(
+            vision_dim=64, ocr_dim=32, hidden_dim=16, llm_dim=64,
+            num_heads=4, grid_size=(4, 4),
+        )
+        raise AssertionError("mismatched ocr_dim/llm_dim must raise")
+    except ValueError:
+        pass
+    print("[zero-init] native 2053-d input + Qwen residual ... PASS")
+
+
+def test_cross_visual_stream_option():
+    common = dict(
+        vision_dim=64, ocr_dim=32, vis_stat_dim=2, hidden_dim=16,
+        llm_dim=32, num_heads=4, grid_size=(4, 4), dropout=0.0,
+    )
+    mod_llm = OCRContextGatedModule(**common, cross_use_rgb_llm=True).eval()
+    mod_clip = OCRContextGatedModule(**common, cross_use_rgb_llm=False).eval()
+    assert mod_llm.cross_use_rgb_llm is True
+    assert mod_clip.cross_use_rgb_llm is False
+    # rgb_llm stream lives in Qwen/LLM width; raw CLIP stream uses vision_dim.
+    assert mod_llm.k_cross[1].in_features == 32
+    assert mod_llm.v_cross[1].in_features == 32
+    assert mod_clip.k_cross[1].in_features == 64
+    assert mod_clip.v_cross[1].in_features == 64
+
+    torch.manual_seed(5)
+    b, m, n = 2, 3, 16
+    rgb = torch.randn(b, n, 64)
+    embeds = torch.randn(b, m, 32)
+    boxes = torch.tensor([
+        [[0.1, 0.1, 0.4, 0.4], [0.5, 0.2, 0.9, 0.5], [0.2, 0.6, 0.6, 0.9]],
+        [[0.2, 0.2, 0.7, 0.5], [0.0, 0.0, 0.3, 0.3], [0.4, 0.4, 0.8, 0.8]],
+    ])
+    conf = torch.rand(b, m, 1)
+    stats = torch.rand(b, m, 2)
+    mask = torch.ones(b, m, dtype=torch.bool)
+    with torch.no_grad():
+        out = mod_llm(rgb, embeds, boxes, conf, stats, mask)
+    assert out.shape == (b, n + m, 32) and torch.isfinite(out).all()
+    print("[cross-rgbllm] k/v stream option ................ PASS")
+
+
 def main():
     test_information_leakage_and_detach()
     test_m0_and_variable_mask()
     test_clip_preprocessing_box_alignment()
     test_grpo_and_pruning_replacement()
+    test_qwen_native_zero_init_residual()
+    test_cross_visual_stream_option()
     print("\nOCR CONTEXT UNIT TESTS PASSED")
 
 

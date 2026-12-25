@@ -14,7 +14,7 @@ Extends the stock 2D pipeline instead of replacing it:
 Feature bundle format (``torch.save`` of a dict):
 
     {
-        "ocr_embeds":         FloatTensor [M, 384],   # frozen MiniLM
+        "ocr_embeds":         FloatTensor [M, 2048],  # frozen Qwen embed_tokens mean-pool
         "ocr_boxes_px":       FloatTensor [M, 4],     # original pixel xyxy
         "ocr_img_size":       LongTensor  [2],        # (H, W) of the image
         "ocr_conf":           FloatTensor [M, 1],     # PaddleOCR confidence
@@ -143,7 +143,7 @@ class LazySupervisedOCRDDataset(LazySupervisedDataset):
 
     def __init__(self, data_path: str, tokenizer, data_args):
         super().__init__(data_path=data_path, tokenizer=tokenizer, data_args=data_args)
-        self.ocr_embed_dim = int(getattr(data_args, "ocr_embed_dim", 384))
+        self.ocr_embed_dim = int(getattr(data_args, "ocr_embed_dim", 2048))
         self.ocr_vis_stat_dim = int(getattr(data_args, "ocr_vis_stat_dim", 2))
         self.ocr_feat_root = getattr(data_args, "ocr_feat_root", None) or ""
         self.ocr_condition = getattr(data_args, "ocr_condition", "clean") or "clean"

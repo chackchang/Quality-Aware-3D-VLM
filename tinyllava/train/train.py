@@ -40,6 +40,39 @@ def _load_vision_settings(model_arguments):
         vision_args['model_name_or_path2'] = model_arguments.vision_tower2.split(':')[-1]
     return vision_args
 
+def _load_pre_trained_rgb_connector(model, pretrained_path):
+    """Copy MLP2x-GELU connector weights into ocr_context.rgb_llm_proj."""
+    import torch
+
+    state = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+    inner = model.connector._connector
+    if not hasattr(inner, "rgb_llm_proj"):
+        raise ValueError(
+            f"pretrained_rgb_connector_path requires an rgb_llm_proj branch, "
+            f"got connector {type(model.connector).__name__}"
+        )
+    rgb_proj = inner.rgb_llm_proj
+    mapping = {
+        "0": "_connector.0",
+        "2": "_connector.2",
+    }
+    dtype = next(rgb_proj.parameters()).dtype
+    with torch.no_grad():
+        for dst_idx, src_prefix in mapping.items():
+            for suffix in ("weight", "bias"):
+                src_key = f"{src_prefix}.{suffix}"
+                if src_key not in state:
+                    raise KeyError(f"{pretrained_path}: missing key {src_key}")
+                dst = getattr(rgb_proj[int(dst_idx)], suffix)
+                if tuple(state[src_key].shape) != tuple(dst.shape):
+                    raise ValueError(
+                        f"{src_key} shape {tuple(state[src_key].shape)} != "
+                        f"rgb_llm_proj[{dst_idx}].{suffix} {tuple(dst.shape)}"
+                    )
+                dst.copy_(state[src_key].to(device=dst.device, dtype=dtype))
+    print(f"Loaded pretrained RGB connector from {pretrained_path}")
+
+
 def _load_connector_settings(model_arguments):
     connector_args = {}
     connector_args['connector_type'] = model_arguments.connector_type
@@ -52,7 +85,16 @@ def train():
     parser = transformers.HfArgumentParser(
         (ModelArguments, DataArguments, TrainingArguments))
     model_arguments, data_arguments, training_arguments = parser.parse_args_into_dataclasses()
-    
+
+    # DataArguments intentionally does not redefine the OCR width flags (that
+    # would create duplicate CLI options in HfArgumentParser); mirror the
+    # ModelArguments values so LazySupervisedOCRDDataset sees them.
+    data_arguments.ocr_embed_dim = model_arguments.ocr_embed_dim
+    data_arguments.ocr_vis_stat_dim = model_arguments.ocr_vis_stat_dim
+    training_arguments.freeze_rgb_llm_proj = getattr(
+        model_arguments, "freeze_rgb_llm_proj", False
+    )
+
     logger_setting(getattr(training_arguments, 'output_dir', None))
 
     training_recipe = TrainingRecipeFactory(training_arguments.training_recipe)(training_arguments) 
@@ -69,6 +111,10 @@ def train():
         model.load_llm(**model_args['llm'])
         model.load_vision_tower(**model_args['vision_tower'])
         model.load_connector(**model_args['connector'])
+    if getattr(model_arguments, 'pretrained_rgb_connector_path', None):
+        _load_pre_trained_rgb_connector(
+            model, model_arguments.pretrained_rgb_connector_path
+        )
 
     model = training_recipe(model)
     model.config.use_cache = False
