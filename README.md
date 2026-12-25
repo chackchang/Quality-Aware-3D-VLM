@@ -84,9 +84,9 @@ flowchart LR
 
 > `ocr_corrupt_50` 对 50% 文本框在 2048 维 Qwen 嵌入空间叠加高斯噪声；右图卡片中的乱码字形代表被污染嵌入，并在括号中给出原始 OCR 文本以便对照。
 
-![GRPO-300 可解释性案例 1：MacBook](assets/demo_case1.png)
+![GRPO-300 可解释性案例 1：Muffins sign](assets/demo_case1.png)
 
-*案例 1 — 样本 `34624_00020`，问题“what kind of comupter is this?”。4 个 OCR 框中有 2 个清晰框（`Select` `w=0.83`、`MacBook` `w=0.92`）与 2 个污染框（`0o-Back` `w=0.22`、`Contique` `w=0.26`）；SFT 基线预测 `17`，GRPO-300 精准输出 `macbook`。*
+*案例 1 — 样本 `35010_00343`，问题“what kind of food is mentioned here?”。4 个 OCR 框中有 2 个清晰框（`BIG` `w=0.89`、`NICE` `w=0.94`）与 2 个污染框（`BAPS` `w=0.21`、`MUFFINS` `w=0.17`）；SFT 基线预测 `2`，GRPO-300 精准输出 `muffins`。*
 
 ![GRPO-300 可解释性案例 2：CASIO watch](assets/demo_case2.png)
 
