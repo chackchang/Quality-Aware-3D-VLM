@@ -39,40 +39,7 @@
 
 ## ② 端到端数据流图
 
-```mermaid
-flowchart LR
-  subgraph IN["输入与离线特征"]
-    IMG["RGB 图像"] --> CLIP["冻结 CLIP ViT-L/14-336<br/>24×24 = 576 patch tokens"]
-    OCRTXT["OCR 文本 + 框坐标 + 置信度"] --> EMB["冻结 Qwen embed_tokens<br/>mean-pool → E_ocr [M, 2048]"]
-    OCRTXT --> GEO["框归一化 b_j(4) + 置信度 q_j(1)<br/>局部清晰度 v_j(2)"]
-  end
-
-  subgraph MOD["OCRContextGatedModule（可训练）"]
-    U["u_j = [E_ocr; b_j; q_j]<br/>2053 维"] --> WH["w_ocr 质量头<br/>纯文本侧 MLP"]
-    U --> P["ocr_token_proj → 256"]
-    P --> SA["Step 1 质量引导 OCR 自注意力<br/>layout bias + log(w_ocr) key bias"]
-    SA --> CA["Step 2 跨模态视觉检索<br/>24×24 空间高斯偏置<br/>β_j = tanh(α)·w_vis/(w_vis+w_ocr)"]
-    CLIP -->|"K/V: raw CLIP rgb_tokens (默认)"| CA
-    GEO --> VS["视觉清晰度头 → w_vis"]
-    CLIP --> VS
-    VS --> CA
-    CA --> RES["Step 3 零初始化残差<br/>z_j = E_ocr_j + zero_init_proj(h2_j)"]
-    WH --> G["主质量门控<br/>z_gated = w_ocr·z + (1-w_ocr)·e_unreliable"]
-    RES --> G
-  end
-
-  CLIP --> RPROJ["冻结预训练 rgb_llm_proj<br/>rgb_llm [576, 2048]"]
-  G --> CAT["拼接 [rgb_llm; z_gated]<br/>[576+M, 2048]"]
-  RPROJ --> CAT
-  CAT --> QWEN["Qwen2.5-3B-Instruct + LoRA<br/>r=16, alpha=32"]
-  QWEN --> OUT["答案文本"]
-  QWEN -.->|"UG-GRPO: KL + 动态采样 + 混合工况奖励"| RL["GRPO-300 策略"]
-
-  classDef frozen fill:#eef3fb,stroke:#257de0,color:#191919;
-  classDef trainable fill:#fff3e8,stroke:#e76624,color:#191919;
-  class CLIP,EMB,RPROJ frozen;
-  class WH,VS,CA,RES,G trainable;
-```
+![UG-OCR-VLM 算法流程图](assets/流程图.jpg)
 
 > 消融开关 `ocr_cross_use_rgb_llm=True` 会将 Step 2 的 cross K/V 从原始 CLIP `rgb_tokens` 替换为 LLM 空间的 `rgb_llm`；全量 819 条验证显示该变体在四工况下均更差，因此默认保持 `False`。
 
